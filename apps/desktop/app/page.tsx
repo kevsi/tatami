@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { bandeVirtualisableEst, decalageAncrage, fenetreBande, hauteurRendueMesuree, hauteursBande, largeurImagePx, offsetsBande, pasDeDefilement } from '../lib/bande-hauteurs';
@@ -33,12 +33,31 @@ import { chapitresSansDoublons } from '../lib/chapitres-doublons';
 import { chapitreLu, type PositionLecture } from '../lib/nettoyage-telechargements';
 import { prioriserChapitreEnCours } from '../lib/ordre-telechargement';
 import { sourceDeLaFiche } from '../lib/source-fiche';
+import {
+  besoinDetailsSurvol,
+  DELAI_INFOBULLE_MS,
+  fusionnerMangaSurvol,
+  placerInfobulle,
+  type RectSurvol,
+} from '../lib/survol-carte';
 import { attenteDepasseLeSeuil } from '../lib/chargement-long';
 import { fusionnerPremierePage, nouvellesEntrees } from '../lib/catalogue-pagination';
 import { formatTaille } from '../lib/format-taille';
 import { cartesAFaire, entreesFraiches, type EntreeRecent } from '../lib/cartes-recentes';
 import { ciblePrechargement, chapitresVoisins } from '../lib/prechargement';
 import { PAGES_AVANCE_HORS_FENETRE, DELAI_SURVOL_MS, doitPrechargerAuSurvol, pagesAPrecharger } from '../lib/prechargement-pages';
+import {
+  ACCUEIL_CARTES_MAX,
+  ACCUEIL_SOURCES_KEY,
+  ACCUEIL_SOURCES_MAX,
+  ACCUEIL_UNE_MAX,
+  assemblerDecouverte,
+  lireSourcesAccueil,
+  repartirTaillesCartes,
+  selectionALaUne,
+  sourcesDeLAcueil,
+} from '../lib/accueil-decouverte';
+import { SECTIONS_PARAMETRES, ancreSection } from '../lib/parametres-sections';
 import { LecteurBande } from './bande-lecteur';
 import { LecteurBarre } from './barre-lecteur';
 import type { Chapter, Page } from './lecteur-types';
@@ -116,6 +135,9 @@ type Manga = {
   contentRating?: string | null;
   tags?: Tag[];
 };
+/** Infobulle de survol : la carte survolée et la boîte qu'elle occupait au
+ *  moment où l'infobulle s'est ouverte (pour la placer à côté). */
+type SurvolCarte = { manga: Manga; ancre: RectSurvol };
 /** Page d'un `.cbz` déjà téléchargé : servie par Rust, sans moteur ni réseau. */
 type LocalPage = { index: number; token: string; name: string; width: number; height: number };
 /** Résumé d'une passe de recherche globale (`recherche_globale`).
@@ -649,6 +671,7 @@ function loadPrefs(): {
 }
 const TABS = [
   { id: 'home', cle: 'nav.accueil' },
+  { id: 'lectures', cle: 'nav.mesLectures' },
   { id: 'catalog', cle: 'nav.catalogues' },
   { id: 'downloads', cle: 'nav.telechargements' },
   { id: 'settings', cle: 'nav.parametres' },
@@ -824,6 +847,100 @@ function Vignette({
 }
 
 /**
+ * Infobulle de survol d'une carte webtoon : ce que la liste ne montre pas
+ * (statut, auteur, genres, note, résumé) sans avoir à ouvrir la fiche.
+ *
+ * Montée dans `renderSuperpositions()`, donc **hors de `.manga`** (qui a
+ * `overflow: hidden` et un `transform` au survol : un enfant y serait rogné
+ * ou déplacé avec la carte) et en `position: fixed` comme le toast et le
+ * bouton retour en haut. Elle n'est rendue que lorsqu'une carte est survolée
+ * — l'export statique ne la voit jamais côté serveur. `pointer-events: none`
+ * pour ne pas voler le survol ni intercepter le clic de la carte décrite.
+ *
+ * Positionnement : `placerInfobulle` (pur, testé) choisit le côté, puis
+ * `useLayoutEffect` pose `left`/`top` sur le nœud **avant la peinture**
+ * — pas de `setState` dans un effet, donc pas de rendu en cascade.
+ */
+function InfobulleSurvol({
+  survol,
+  nomSource,
+}: {
+  survol: SurvolCarte | null;
+  nomSource: (nom: string) => string;
+}) {
+  const { t } = useI18n();
+  const ref = useRef<HTMLDivElement | null>(null);
+  const ancre = survol?.ancre ?? null;
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !ancre) return;
+    const placer = () => {
+      const boite = el.getBoundingClientRect();
+      const p = placerInfobulle(
+        ancre,
+        { largeur: boite.width, hauteur: boite.height },
+        { largeur: window.innerWidth, hauteur: window.innerHeight },
+      );
+      el.style.left = `${Math.round(p.gauche)}px`;
+      el.style.top = `${Math.round(p.haut)}px`;
+      el.style.visibility = 'visible';
+      el.dataset.cote = p.cote;
+    };
+    placer();
+    // Le résumé arrive parfois après le premier rendu (`details`) : la
+    // boîte grandit, donc on recalcule au lieu de laisser le bas dépasser.
+    const observateur = new ResizeObserver(placer);
+    observateur.observe(el);
+    window.addEventListener('resize', placer);
+    return () => {
+      observateur.disconnect();
+      window.removeEventListener('resize', placer);
+    };
+  }, [ancre]);
+
+  if (!survol) return null;
+
+  const { manga } = survol;
+  const nom = nomSource(manga.source);
+  // L'en-tête porte déjà la source : la ligne « Source » de `infoRows` serait
+  // un doublon, et son libellé brut n'a pas le `displayName` des sources perso.
+  const rows = infoRows(manga, t, '');
+  const resume = plainText(manga.description);
+
+  return (
+    <div className="survol-infobulle" role="tooltip" ref={ref}>
+      <div className="survol-entete">
+        <Vignette jeton={manga.coverToken} titre={manga.title} classe="survol-cover" />
+        <div className="survol-titres">
+          <strong className="survol-titre">{manga.title}</strong>
+          <span className="survol-source">{nom}</span>
+        </div>
+        {manga.contentRating === 'ADULT' && (
+          <span className="survol-adulte">{t('carte.adulte')}</span>
+        )}
+      </div>
+      {rows.length > 0 && (
+        <dl className="survol-rows">
+          {rows.map((r) => (
+            <div className="survol-row" key={r.label}>
+              <dt>{r.label}</dt>
+              <dd>{r.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {resume && (
+        <div className="survol-resume">
+          <span className="survol-resume-label">{t('survol.resume')}</span>
+          <p className="survol-texte">{resume}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
  * Retour en haut des longues listes. Demandé le 2026-10-25 : « l'icône
  * revenir en haut quand je suis trop en bas dans la liste des webtoons ».
  *
@@ -953,6 +1070,7 @@ const ETATS_SERIE = [
 function infoRows(
   m: Manga | null,
   t: (k: MessageKey, v?: Record<string, string | number>) => string,
+  libelleSource?: string,
 ): { label: string; value: string }[] {
   if (!m) return [];
   const rows: { label: string; value: string }[] = [];
@@ -978,8 +1096,10 @@ function infoRows(
   // perso peuvent porter une chaîne vide pour certains champs, et la ligne
   // « Source » en sortait **avec un `<dd>` vide** — exactement la « ligne vide
   // pire qu'une ligne absente » que la doc de ce module proscrit. Une chaîne
-  // vide n'est pas une donnée.
-  const valeurSource = String(m.source ?? '').trim();
+  // vide n'est pas une donnée. `libelleSource` permet à l'infobulle de survol
+  // de nommer la source par son `displayName` (ou de l'omettre quand son
+  // en-tête la porte déjà).
+  const valeurSource = String(libelleSource ?? m.source ?? '').trim();
   if (valeurSource) {
     rows.push({ label: t('fiche.source'), value: valeurSource });
   }
@@ -1365,6 +1485,32 @@ export default function Home() {
   const [latestOffset, setLatestOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [openManga, setOpenManga] = useState<Manga | null>(null);
+  // Infobulle de survol : la carte survolée et sa boîte au moment de
+  // l'ouverture. État `null` = pas de portail monté, export statique propre.
+  const [survolCarte, setSurvolCarte] = useState<SurvolCarte | null>(null);
+  const minuteurInfobulle = useRef<number | null>(null);
+  // Résultats `details` déjà obtenus pour le survol (clé `source|url`), et
+  // clés déjà tentées — y compris en échec : un survol ne relance pas une
+  // requête réseau qui vient d'échouer à chaque passage de souris.
+  const survolDetails = useRef(new Map<string, Manga>());
+  const survolTentes = useRef(new Set<string>());
+  const survolOuvert = survolCarte !== null;
+  // Un défilement (y compris le défilement virtuel du lecteur) ou Échap ferme
+  // l'infobulle : sa position est fixe et liée à la carte d'origine, donc la
+  // laisser en place après un scroll la détacherait de la carte décrite.
+  useEffect(() => {
+    if (!survolOuvert) return;
+    const fermer = () => setSurvolCarte(null);
+    const auClavier = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') fermer();
+    };
+    window.addEventListener('scroll', fermer, true);
+    window.addEventListener('keydown', auClavier);
+    return () => {
+      window.removeEventListener('scroll', fermer, true);
+      window.removeEventListener('keydown', auClavier);
+    };
+  }, [survolOuvert]);
   // Cache mémoire des données lentes à recharger : re-ouvrir une fiche ou un
   // chapitre déjà vus ne repasse plus par le réseau. Clé = source|url.
   const cacheChapitres = useRef(new Map<string, Chapter[]>());
@@ -1634,6 +1780,34 @@ export default function Home() {
   const [rating, setRating] = useState('SUGGESTIVE');
   const [onePageOnly, setOnePageOnly] = useState(false);
   const [listTimeout, setListTimeout] = useState(60);
+  // ─── Découverte de l'accueil (2026-12-18) ───
+  // Sources retenues pour le tirage (`null` = toutes, même convention que la
+  // liste blanche du catalogue). Lues au montage — voir l'effet plus bas.
+  const [sourcesAccueil, setSourcesAccueil] = useState<string[] | null>(null);
+  // Cartes tirées au hasard : les premières deviennent « À la une », la suite
+  // alimente la grille de découverte bornée.
+  const [cartesDecouverte, setCartesDecouverte] = useState<Manga[]>([]);
+  const [decouverteCharge, setDecouverteCharge] = useState(false);
+  // Petite carte cliquée dans « À la une » : elle devient la grande carte.
+  const [uneIndex, setUneIndex] = useState(0);
+  // Génération du tirage : la réponse d'une passe partie avant une nouvelle
+  // sélection de sources ne doit pas écraser l'écran (même garde que le
+  // catalogue, `catalogueGen`).
+  const decouverteGen = useRef(0);
+  // Les grandes cartes « À la une » sont les premières du tirage ; la suite
+  // alimente la grille. Tous ces dérivés sont des **calculs du rendu** — aucun
+  // état intermédiaire à recopier (leçon du `setState` dans un effet, §14).
+  const cartesUne = useMemo(() => selectionALaUne(cartesDecouverte), [cartesDecouverte]);
+  const uneIndexEffectif = cartesUne.length === 0 ? 0 : Math.min(uneIndex, cartesUne.length - 1);
+  const uneCourante = cartesUne.length > 0 ? cartesUne[uneIndexEffectif] : null;
+  const cartesGrille = useMemo(
+    () => cartesDecouverte.slice(ACCUEIL_UNE_MAX),
+    [cartesDecouverte],
+  );
+  const taillesGrille = useMemo(
+    () => repartirTaillesCartes(cartesGrille.length),
+    [cartesGrille],
+  );
   const [deleteTarget, setDeleteTarget] = useState<LibraryItem | null>(null);
   /** Chapitre lu prêt à être supprimé (confirmation en attente). */
   const [nettoyage, setNettoyage] = useState<{
@@ -2761,6 +2935,12 @@ export default function Home() {
         void refreshShelf();
         void refreshSignets();
       }
+      // Mes Lectures montre les mêmes données que l'accueil : mêmes frais à
+      // l'ouverture, sinon l'écran lit l'état du dernier passage.
+      if (id === 'lectures') {
+        void refreshShelf();
+        void refreshSignets();
+      }
       // Tâche 3.5 : les réglages du planificateur sont relus **à l'ouverture**
       // de l'onglet, pas au montage. L'application passe l'essentiel de son
       // temps ailleurs, et le moteur est séquentiel : une requête au démarrage
@@ -2771,6 +2951,13 @@ export default function Home() {
       // l'ancien écran, rendu avant l'accueil, resterait affiché par-dessus.
       setOpenManga(null);
       if (id !== 'catalog') setSelected(null);
+      // L'infobulle de survol appartient à la vue quittée : la laisser ouverte
+      // la ferait flotter au-dessus de l'écran suivant.
+      if (minuteurInfobulle.current !== null) {
+        window.clearTimeout(minuteurInfobulle.current);
+        minuteurInfobulle.current = null;
+      }
+      setSurvolCarte(null);
       setTab(id);
     },
     [refreshDownloads, refreshShelf, refreshSignets, chargerPlan],
@@ -2806,6 +2993,72 @@ export default function Home() {
       .then((r) => setSourcesOff(r ?? []))
       .catch(() => setSourcesOff([]));
     }, []);
+
+  // La sélection de sources de l'accueil se lit **dans un effet de montage**,
+  // jamais en initialisateur de `useState` : l'export statique ne connaît pas
+  // le `localStorage` de la machine, donc une valeur initiale lue là produisait
+  // un diff d'hydratation qui faisait abandonner toute la page (leçon du
+  // 2026-10-06, même défaut que `useState<MajItem[]>(loadMaj())`).
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    try {
+      setSourcesAccueil(lireSourcesAccueil(window.localStorage.getItem(ACCUEIL_SOURCES_KEY)));
+    } catch {
+      setSourcesAccueil(null);
+    }
+  }, []);
+  /* eslint-enable react-hooks/set-state-in-effect */
+
+  /** Une passe de découverte : tire les sources, demande leur catalogue et
+   *  assemble la liste bornée (module `lib/accueil-decouverte.ts`). Les échecs
+   *  sont ignorés — une source morte ou derrière un challenge ne doit pas
+   *  priver l'accueil des autres. C'est du trafic de fond : chaque requête
+   *  passe par la porte de politesse partagée (`attendreTourAutomatique`),
+   *  comme la marche des derniers chapitres. */
+  const chargerDecouverte = useCallback(async () => {
+    const generation = ++decouverteGen.current;
+    const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sources, ACCUEIL_SOURCES_MAX);
+    if (sourcesCiblees.length === 0) {
+      setCartesDecouverte([]);
+      setDecouverteCharge(false);
+      return;
+    }
+    setDecouverteCharge(true);
+    const listes = await Promise.allSettled(
+      sourcesCiblees.map(async (nom) => {
+        await attendreTourAutomatique(nom);
+        const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', {
+          source: nom,
+          offset: 0,
+          // Chaque source peut fournir de quoi remplir la grille entière :
+          // la borne porte sur l'assemblage, pas sur la collecte.
+          limit: ACCUEIL_CARTES_MAX,
+          query: '',
+          tags: [],
+          contentRating: rating === 'ALL' ? '' : rating,
+          timeoutSecs: listTimeout,
+        });
+        return r.list ?? [];
+      }),
+    );
+    // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
+    // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
+    if (generation !== decouverteGen.current) return;
+    const listesRecues = listes
+      .filter((r): r is PromiseFulfilledResult<Manga[]> => r.status === 'fulfilled')
+      .map((r) => r.value);
+    setCartesDecouverte(
+      assemblerDecouverte(listesRecues, (m) => `${m.source}|${m.url}`),
+    );
+    setDecouverteCharge(false);
+  }, [sourcesAccueil, sources, rating, listTimeout]);
+
+  useEffect(() => {
+    // `chargerDecouverte` pose un état dès son entrée (drapeau de chargement) :
+    // la règle le signale sur l'appel, comme pour `refreshShelf` ci-dessus.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void chargerDecouverte();
+  }, [chargerDecouverte]);
 
   function estDesactivee(nom: string): boolean {
     return sourcesOff.includes(nom);
@@ -3122,6 +3375,7 @@ export default function Home() {
   }
 
   async function toggleFavorite(m: Manga) {
+    fermerInfobulle();
     const target = !isFavorite(m);
     // Mise à jour optimiste : l'interface ne doit pas attendre la base.
     setFavorites((prev) =>
@@ -3709,6 +3963,7 @@ function nomSource(s: Source): string {
   }, [latest, showRecent, selected?.name, recentTick]);
 
   async function loadChapters(m: Manga) {
+    fermerInfobulle();
     setOpenManga(m);
     // La reprise relue plus bas appartient à CETTE fiche : la remettre à zéro
     // évite d'afficher — et de pré-charger — celle de la précédente pendant la
@@ -4227,6 +4482,68 @@ function nomSource(s: Source): string {
   }
 
   // ---------- Sélection multiple + file de téléchargement ----------
+
+  // ---------- Infobulle de survol des cartes ----------
+
+  function annulerInfobulle() {
+    if (minuteurInfobulle.current !== null) {
+      window.clearTimeout(minuteurInfobulle.current);
+      minuteurInfobulle.current = null;
+    }
+  }
+
+  function fermerInfobulle() {
+    annulerInfobulle();
+    setSurvolCarte(null);
+  }
+
+  /** Complète la carte par `details` si elle n'a ni résumé ni genres. */
+  function enrichirSurvol(m: Manga, cle: string) {
+    if (survolTentes.current.has(cle)) return;
+    if (!besoinDetailsSurvol(m)) return;
+    survolTentes.current.add(cle);
+    void invoke<{ manga: Manga }>('details', {
+      source: m.source,
+      mangaUrl: m.url,
+      mangaTitle: m.title,
+    })
+      .then((r) => {
+        if (!r.manga) return;
+        const fusion: Manga = fusionnerMangaSurvol(m, r.manga);
+        survolDetails.current.set(cle, fusion);
+        // Si le pointeur est encore sur cette carte, l'infobulle se complète
+        // en place ; sinon le résultat reste en cache pour le prochain survol.
+        setSurvolCarte((s) =>
+          s && `${s.manga.source}|${s.manga.url}` === cle ? { ...s, manga: fusion } : s,
+        );
+      })
+      .catch(() => {});
+  }
+
+  function entrerSurvol(m: Manga, el: HTMLElement) {
+    annulerInfobulle();
+    const cle = `${m.source}|${m.url}`;
+    const dejaConnue = survolDetails.current.get(cle);
+    minuteurInfobulle.current = window.setTimeout(() => {
+      minuteurInfobulle.current = null;
+      // La carte a pu disparaître entre le survol et le délai (recherche,
+      // changement de source) : ne pas ouvrir une infobulle sans ancre.
+      if (!el.isConnected) return;
+      const r = el.getBoundingClientRect();
+      setSurvolCarte({
+        manga: dejaConnue ?? m,
+        ancre: {
+          left: r.left,
+          top: r.top,
+          right: r.right,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+        },
+      });
+      enrichirSurvol(m, cle);
+    }, DELAI_INFOBULLE_MS);
+  }
 
   function mangaKey(m: Manga) {
     return `${m.source}|${m.url}`;
@@ -4834,6 +5151,30 @@ function nomSource(s: Source): string {
     window.localStorage.setItem(SOURCES_KEY, JSON.stringify(next));
   }
 
+  /** Bascule une source dans le tirage de la découverte de l'accueil
+   *  (panneau réglages). Écrit `ACCUEIL_SOURCES_KEY` — **ne pas confondre** avec
+   *  `SOURCES_KEY`, la liste blanche du catalogue (même famille de clé, autre
+   *  usage). Le stockage est tolérant à l'échec : un réglage d'affichage ne
+   *  doit pas casser l'écran. */
+  function basculerSourceAccueil(nom: string) {
+    const actuelles = sourcesAccueil === null ? sources.map((s) => s.name) : sourcesAccueil;
+    const suivantes = actuelles.includes(nom)
+      ? actuelles.filter((n) => n !== nom)
+      : [...actuelles, nom];
+    setSourcesAccueil(suivantes);
+    try {
+      window.localStorage.setItem(ACCUEIL_SOURCES_KEY, JSON.stringify(suivantes));
+    } catch {}
+  }
+
+  /** « Tout réactiver » : plus de sélection = toutes les sources (`null`). */
+  function reinitialiserSourcesAccueil() {
+    setSourcesAccueil(null);
+    try {
+      window.localStorage.removeItem(ACCUEIL_SOURCES_KEY);
+    } catch {}
+  }
+
   // ---------- Lecteur (0.10) ----------
 
 /** URL d'une page du lecteur, via le protocole local.
@@ -5118,6 +5459,7 @@ function renderSuperpositions() {
       <Toaster toasts={toasts} onClose={fermerToast} />
       <BaseMemoireBanner visible={baseEnMemoire} />
       <RetourHaut />
+      <InfobulleSurvol survol={survolCarte} nomSource={nomSourceParNom} />
     </>
   );
 }
@@ -6072,7 +6414,22 @@ useEffect(() => {
             rien ne se passait. Les autres vues affichent déjà cette erreur. */}
         {error && <p className="error">{error}</p>}
 
-        <section className="panel">
+        {/* Sommaire latéral (2026-12-18) : chaque lien pointe vers le panneau
+            porteur de l'ancre (`ancreSection`). La liste, sa ligne
+            d'information par rubrique et l'ordre vivent dans
+            `lib/parametres-sections.ts`. */}
+        <div className="settings-layout">
+          <aside className="settings-nav" aria-label={t('reglages.sidebar.titre')}>
+            <h2 className="settings-nav-titre">{t('reglages.sidebar.titre')}</h2>
+            {SECTIONS_PARAMETRES.map((s) => (
+              <a key={s.id} className="settings-lien" href={'#' + ancreSection(s.id)}>
+                <span className="settings-lien-titre">{t(s.cleTitre)}</span>
+                <span className="settings-lien-info">{t(s.cleInfo)}</span>
+              </a>
+            ))}
+          </aside>
+          <div className="settings-panneaux">
+        <section className="panel" id={ancreSection('contenu')}>
           <h2>{t('reglages.contenu')}</h2>
           <label className="field">
             {t('reglages.contenu.affiche')}
@@ -6094,7 +6451,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.contenu.note')}</p>
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('categories')}>
           <h2>{t('reglages.categories')}</h2>
           <p className="muted">{t('reglages.categories.note')}</p>
 
@@ -6193,7 +6550,7 @@ useEffect(() => {
           </div>
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('apparence')}>
           <h2>{t('reglages.apparence')}</h2>
           <label className="field">
             {t('reglages.apparence')}
@@ -6209,7 +6566,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.apparence.note')}</p>
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('langue')}>
           <h2>{t('reglages.langue')}</h2>
           <label className="field">
             {t('reglages.langue')}
@@ -6225,7 +6582,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.langue.note')}</p>
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('dossier')}>
           <h2>{t('telechargements.dossier')}</h2>
           {/* Le chemin est affiché ICI, dans le panneau qui le change : mesuré le
               2026-10-05, il n'était montré que dans un autre panneau (« Download »)
@@ -6253,7 +6610,7 @@ useEffect(() => {
             récupérer. La fusion est non destructive (`Store::restaurer` ne
             supprime jamais rien) et le panneau le dit : la première peur de
             quelqu'un qui restaure est d'écraser ses données actuelles. */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('sauvegarde')}>
           <h2>{t('sauvegarde.titre')}</h2>
           <p className="muted">{t('sauvegarde.note')}</p>
           <div className="row-actions">
@@ -6267,7 +6624,7 @@ useEffect(() => {
           <p className="muted">{t('sauvegarde.fusion')}</p>
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('reseau')}>
           <h2>{t('reglages.reseau')}</h2>
           <label className="field">
             {t('reglages.reseau.delai')}
@@ -6300,7 +6657,7 @@ useEffect(() => {
          *  `dernier_pass` est affiché parce que « actif » ne prouve rien : une
          *  veille active qui n'a pas tourné depuis trois jours semble active.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('planificateur')}>
           <h2>{t('plan.titre')}</h2>
           {plan === null ? (
             <p className="muted">{t('plan.chargement')}</p>
@@ -6396,7 +6753,7 @@ useEffect(() => {
          *  envoie, donc le cœur n'a rien à appliquer. L'éteindre n'arrête pas la
          *  veille, seulement l'alerte.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('notifications')}>
           <h2>{t('notif.titre.panneau')}</h2>
           <label className="switch-row">
             <input
@@ -6422,7 +6779,7 @@ useEffect(() => {
          *  écran qui ment : sous Linux sans gestionnaire de bureau, ou quand
          *  une politique bloque le dossier d'auto-démarrage, l'appel échoue.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('demarrage')}>
           <h2>{t('demarrage.titre')}</h2>
           <label className="switch-row">
             <input
@@ -6454,7 +6811,7 @@ useEffect(() => {
          *  `downloading` et `queueCount` sont l'état existant, il n'y a pas de
          *  second compteur.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('maj')}>
           <h2>{t('maj.titre')}</h2>
           <label className="switch-row">
             <input
@@ -6550,7 +6907,7 @@ useEffect(() => {
          *  sans relire serait exactement le défaut que la purge compte pour
          *  éviter.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('journal')}>
           <h2>{t('journal.titre')}</h2>
           <p className="muted">{t('journal.mention')}</p>
           <div className="row-actions">
@@ -6572,7 +6929,7 @@ useEffect(() => {
           {journalOccupe === null && journalErreur && <p className="error">{journalErreur}</p>}
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('lecture')}>
           <h2>{t('reglages.telechargement')}</h2>
           <label className="field">
             {t('reglages.par.page')}
@@ -6609,7 +6966,7 @@ useEffect(() => {
          *  `CHALLENGE_REQUIRED` sont un problème de Cloudflare, pas 1 200
          *  pannes distinctes à pursue une par une.
          */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('etat')}>
           <h2>{t('etat.titre')}</h2>
           <p className="muted">{t('etat.mention')}</p>
           {(() => {
@@ -6683,7 +7040,7 @@ useEffect(() => {
           })()}
         </section>
 
-        <section className="panel">
+        <section className="panel" id={ancreSection('catalogues')}>
           <h2>{t('reglages.catalogues')}</h2>
           <div className="setting-bar">
             <button
@@ -6731,7 +7088,7 @@ useEffect(() => {
         {/* S2.1 — sources personnalisées. La confirmation de suppression est
             en deux temps dans la ligne : la capability ne vaut que
             `dialog:allow-open`, un dialogue natif exigerait de l'élargir. */}
-        <section className="panel">
+        <section className="panel" id={ancreSection('sources-perso')}>
           <h2>{t('sources.perso.titre')}</h2>
           <p className="muted">{t('sources.perso.note')}</p>
           <div className="setting-bar">
@@ -6799,6 +7156,231 @@ useEffect(() => {
             </ul>
           )}
         </section>
+
+        {/* Découverte de l'accueil (2026-12-18) : les chips écrivent
+            `ACCUEIL_SOURCES_KEY`. `null` = aucune sélection = toutes les
+            sources, même convention que la liste blanche du catalogue
+            (`enabled`). Le plafond d'affichage et la note de troncature
+            reprennent ceux du panneau Catalogues. */}
+        <section className="panel" id={ancreSection('accueil')}>
+          <h2>{t('accueil.reglages.titre')}</h2>
+          <p className="muted">{t('accueil.reglages.note')}</p>
+          <div className="setting-bar">
+            <button
+              className="btn"
+              onClick={reinitialiserSourcesAccueil}
+              disabled={sourcesAccueil === null}
+            >
+              {t('accueil.reglages.reinitialiser')}
+            </button>
+            <span className="muted">
+              {t('accueil.reglages.compte', {
+                actives:
+                  sourcesAccueil === null
+                    ? sources.length
+                    : sourcesAccueil.filter((nom) => sources.some((s) => s.name === nom)).length,
+                total: sources.length,
+              })}
+            </span>
+          </div>
+          <div className="chip-wrap">
+            {sources.slice(0, 200).map((s) => {
+              // Tant que l'utilisateur n'a rien touché (`null`), tout est actif :
+              // on ne peint la chip qu'à partir d'une sélection explicite.
+              const on = sourcesAccueil === null || sourcesAccueil.includes(s.name);
+              return (
+                <button
+                  key={s.name}
+                  className="chip"
+                  aria-pressed={on}
+                  onClick={() => basculerSourceAccueil(s.name)}
+                >
+                  {s.displayName ?? s.name}
+                </button>
+              );
+            })}
+          </div>
+          {sources.length > 200 && (
+            <p className="muted">{t('catalogue.tronque', { n: sources.length })}</p>
+          )}
+        </section>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  // ---------- Vue : Mes Lectures (2026-12-18) ----------
+  // Historique et signets, repris tels quels de l'accueil : même rendu, un
+  // écran dédié. L'état vide n'apparaît qu'une fois la base lue — annoncer
+  // « aucune lecture » pendant les 295 ms mesurés du squelette contredit le
+  // contenu qui arrive juste après.
+  if (tab === 'lectures' && !reader) {
+    return (
+      <main>
+        <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
+        <header className="page-head">
+          <h1>{t('nav.mesLectures')}</h1>
+          <span className="sub">{t('lectures.sous.titre')}</span>
+        </header>
+
+        {error && <p className="error">{error}</p>}
+
+        <div className="band">
+          {t('lectures.encours')}
+          <label className="recent-toggle" title={t('accueil.incognito.note')}>
+            <input
+              type="checkbox"
+              checked={incognito}
+              onChange={(e) => {
+                const hide = e.target.checked;
+                setIncognito(hide);
+                window.localStorage.setItem(INCOGNITO_KEY, hide ? '1' : '0');
+                void refreshShelf(hide);
+                // Même rechargement des signets que sur l'accueil : sans lui,
+                // l'interrupteur ne les touchait pas (mesuré le 2026-10-18).
+                void refreshSignets(undefined, hide);
+              }}
+            />
+            <span>{t('accueil.incognito')}</span>
+          </label>
+        </div>
+
+        {shelfCharge ? (
+          <div className="manga-grid" aria-busy="true" aria-label={t('accueil.chargement')}>
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div className="manga squelette-carte" key={i} aria-hidden="true">
+                <div className="manga-open">
+                  <span className="cover">
+                    <span className="thumb" />
+                  </span>
+                  <span className="label" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : recent.length === 0 && signets.length === 0 ? (
+          <div className="empty">
+            <p className="empty-title">{t('lectures.vide.titre')}</p>
+            <p className="muted">{t('lectures.vide.note')}</p>
+            <button className="btn btn-primary" onClick={() => goTab('catalog')}>
+              {t('lectures.explorer')}
+            </button>
+          </div>
+        ) : recent.length === 0 ? null : (
+          <div className="dl-grid">
+            {recent.map((h) => (
+              <article className="dl-card ouvrable" key={`${h.source}|${h.manga_url}`}>
+                <Vignette jeton={h.cover_token} titre={h.title} />
+                <div className="dl-body">
+                  <h3 className="dl-title">{h.title}</h3>
+                  <span className="muted dl-meta">
+                    {h.source}
+                    {h.chapter_title ? ` · ${h.chapter_title}` : ''}
+                  </span>
+                  <span className="muted dl-meta">
+                    {t('accueil.page.sur', {
+                      p: h.page_index + 1,
+                      n: h.page_count || '?',
+                      quand: depuis(t, h.read_at),
+                    })}
+                  </span>
+                  <div className="dl-actions">
+                    <button
+                      className="btn btn-primary"
+                      disabled={readerLoading}
+                      onClick={() => void resumeReading(h)}
+                    >
+                      {readerLoading ? t('accueil.ouverture') : t('accueil.reprendre')}
+                    </button>
+                    <button
+                      className="btn btn-ghost"
+                      aria-label={t('accueil.oublier.titre', { titre: h.title })}
+                      title={t('accueil.oublier.titre', { titre: h.title })}
+                      onClick={() => {
+                        void invoke('forget_history', {
+                          source: h.source,
+                          mangaUrl: h.manga_url,
+                        })
+                          .then(() => refreshShelf())
+                          .catch((e) => setError(t('erreur.purge', { raison: String(e) })));
+                      }}
+                    >
+                      {t('accueil.oublier')}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  className="dl-open"
+                  aria-label={t('accueil.fiche.titre', { titre: h.title })}
+                  title={t('accueil.fiche.titre', { titre: h.title })}
+                  onClick={() => void loadChapters(mangaDepuisHistorique(h))}
+                />
+              </article>
+            ))}
+          </div>
+        )}
+
+        {signets.length > 0 && (
+          <>
+            <div className="band">
+              {t('accueil.vos.signets')}
+              <span className="muted">
+                {t('accueil.pages.marquees', {
+                  n: signets.length,
+                  s: signets.length > 1 ? 's' : '',
+                })}
+              </span>
+            </div>
+            <div className="bm-list">
+              {signets.map((b) => (
+                <div
+                  className="bm"
+                  key={`${b.source}|${b.manga_url}|${b.chapter_url}|${b.page_index}`}
+                >
+                  <span className="bm-cover">
+                    <Vignette jeton={b.cover_token} titre={b.title} />
+                  </span>
+                  <span className="bm-text">
+                    <b>{b.title}</b>
+                    <span className="muted">
+                      {b.source}
+                      {b.chapter_title ? ` · ${b.chapter_title}` : ''} ·{' '}
+                      {t('accueil.page.sur', {
+                        p: b.page_index + 1,
+                        n: b.page_count,
+                        quand: depuis(t, b.created_at),
+                      })}
+                    </span>
+                  </span>
+                  <button className="btn" onClick={() => void ouvrirSignet(b)}>
+                    {t('accueil.rouvrir')}
+                  </button>
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      const avant = signets;
+                      setSignets(avant.filter((x) => !memeSignet(x, b)));
+                      void invoke('remove_bookmark', {
+                        source: b.source,
+                        mangaUrl: b.manga_url,
+                        chapterUrl: b.chapter_url,
+                        pageIndex: b.page_index,
+                      })
+                        .then(() => refreshSignets())
+                        .catch((e) => {
+                          setSignets(avant);
+                          setError(t('erreur.signet', { raison: String(e) }));
+                        });
+                    }}
+                  >
+                    {t('accueil.retirer')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
       </main>
     );
   }
@@ -7989,6 +8571,17 @@ if (reader) {
                   key={key}
                   data-manga-key={key}
                   className={`manga${selectMode ? ' pickable' : ''}${isPicked ? ' picked' : ''}`}
+                  onClick={fermerInfobulle}
+                  onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
+                  onMouseLeave={fermerInfobulle}
+                  onFocus={(e) => entrerSurvol(m, e.currentTarget)}
+                  onBlur={(e) => {
+                    if (
+                      !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))
+                    ) {
+                      fermerInfobulle();
+                    }
+                  }}
                 >
                   {/* La carte est un `div` et non un `button` : le bouton favori
                       est un frère, pas un enfant (un bouton dans un bouton est
@@ -8079,6 +8672,11 @@ if (reader) {
 // ---------- Vue : accueil ----------
   // Reprise de lecture, favoris, mode incognito.
   if (tab === 'home' && !reader) {
+    // Nom lisible d'une source : les sources personnalisées portent un
+    // `displayName` distinct de leur identifiant (leçon du 2026-10-07 —
+    // « le nom qu'une source porte n'est pas son identifiant »).
+    const nomAfficheSource = (nom: string) =>
+      sources.find((s) => s.name === nom)?.displayName ?? nom;
     return (
       <main>
         <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
@@ -8102,6 +8700,121 @@ if (reader) {
         </header>
 
         {error && <p className="error">{error}</p>}
+
+        {/* Découverte de l'accueil (2026-12-18) : « À la une » puis la grille.
+         *  Tout vient d'un même tirage (`chargerDecouverte`) : les premières
+         *  cartes sont « À la une », la grande carte est celle choisie par le
+         *  clic sur une petite, la suite alimente la grille bornée. Le message
+         *  de chargement ne s'affiche que tant qu'aucune carte n'est arrivée :
+         *  un nouveau tirage par-dessus l'ancien garde l'écran rempli.
+         *  Le survol réutilise l'infobulle commune (`entrerSurvol`), comme les
+         *  favoris — une carte de découverte n'a ni résumé ni genres, donc le
+         *  `details` de complétion part au premier survol. */}
+        {decouverteCharge && cartesDecouverte.length === 0 ? (
+          <p className="muted">{t('accueil.decouverte.chargement')}</p>
+        ) : cartesDecouverte.length === 0 ? (
+          <p className="muted">{t('accueil.decouverte.vide')}</p>
+        ) : (
+          <>
+            <section className="une" aria-label={t('accueil.une.titre')}>
+              <div className="band">
+                {t('accueil.une.titre')}
+                <span className="muted">{t('accueil.une.choisir')}</span>
+              </div>
+              {uneCourante && (
+                <article
+                  className="une-carte"
+                  onClick={fermerInfobulle}
+                  onMouseEnter={(e) => entrerSurvol(uneCourante, e.currentTarget)}
+                  onMouseLeave={fermerInfobulle}
+                  onFocus={(e) => entrerSurvol(uneCourante, e.currentTarget)}
+                  onBlur={(e) => {
+                    if (
+                      !(
+                        e.relatedTarget instanceof Node &&
+                        e.currentTarget.contains(e.relatedTarget)
+                      )
+                    ) {
+                      fermerInfobulle();
+                    }
+                  }}
+                >
+                  <span className="une-couverture">
+                    <Vignette jeton={uneCourante.coverToken} titre={uneCourante.title} />
+                  </span>
+                  <div className="une-info">
+                    <h3 className="une-titre">{uneCourante.title}</h3>
+                    <span className="une-src muted">{nomAfficheSource(uneCourante.source)}</span>
+                  </div>
+                  {/* La carte entière ouvre la fiche : le bouton est un frère du
+                      contenu, en surimpression (cf. `.dl-open`) — un bouton dans
+                      un bouton serait du HTML invalide. */}
+                  <button
+                    className="une-open"
+                    aria-label={t('accueil.une.ouvrir', { titre: uneCourante.title })}
+                    title={t('accueil.une.ouvrir', { titre: uneCourante.title })}
+                    onClick={() => void loadChapters(uneCourante)}
+                  />
+                </article>
+              )}
+              <div className="une-selector" role="group" aria-label={t('accueil.une.choisir')}>
+                {cartesUne.map((m, i) => (
+                  <button
+                    key={mangaKey(m)}
+                    className={`une-mini${i === uneIndexEffectif ? ' on' : ''}`}
+                    aria-pressed={i === uneIndexEffectif}
+                    aria-label={t('accueil.une.selection', { titre: m.title })}
+                    title={t('accueil.une.selection', { titre: m.title })}
+                    onClick={() => setUneIndex(i)}
+                  >
+                    <Vignette jeton={m.coverToken} titre={m.title} />
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <section aria-label={t('accueil.decouverte.titre')}>
+              <div className="band">
+                {t('accueil.decouverte.titre')}
+                <span className="muted">{t('accueil.decouverte.sous.titre')}</span>
+              </div>
+              <div className="dec-grid">
+                {cartesGrille.map((m, i) => (
+                  <div
+                    key={mangaKey(m)}
+                    className={`manga dec-${taillesGrille[i]}`}
+                    onClick={fermerInfobulle}
+                    onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
+                    onMouseLeave={fermerInfobulle}
+                    onFocus={(e) => entrerSurvol(m, e.currentTarget)}
+                    onBlur={(e) => {
+                      if (
+                        !(
+                          e.relatedTarget instanceof Node &&
+                          e.currentTarget.contains(e.relatedTarget)
+                        )
+                      ) {
+                        fermerInfobulle();
+                      }
+                    }}
+                  >
+                    <button
+                      className="manga-open"
+                      aria-label={t('accueil.fiche.titre', { titre: m.title })}
+                      onClick={() => void loadChapters(m)}
+                    >
+                      <span className="cover">
+                        <Vignette jeton={m.coverToken} titre={m.title} />
+                      </span>
+                      <span className="label">{m.title}</span>
+                      <span className="recent-line fav-src">{nomAfficheSource(m.source)}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
 
         {/* Tâche 3.2 — le flux « mises à jour », en tête de l'accueil.
          *
@@ -8442,7 +9155,21 @@ if (reader) {
                 contentRating: f.content_rating,
               };
               return (
-                <div className="manga" key={`${f.source}|${f.manga_url}`}>
+                <div
+                  className="manga"
+                  key={`${f.source}|${f.manga_url}`}
+                  onClick={fermerInfobulle}
+                  onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
+                  onMouseLeave={fermerInfobulle}
+                  onFocus={(e) => entrerSurvol(m, e.currentTarget)}
+                  onBlur={(e) => {
+                    if (
+                      !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))
+                    ) {
+                      fermerInfobulle();
+                    }
+                  }}
+                >
                   <button
                     className="manga-open"
                     onClick={() => void loadChapters(m)}
@@ -8595,7 +9322,25 @@ if (reader) {
                 {rechResultats.slice(0, rechAffiches).map((m) => {
                   const key = mangaKey(m);
                   return (
-                    <div key={key} className="manga" data-manga-key={key}>
+                    <div
+                      key={key}
+                      className="manga"
+                      data-manga-key={key}
+                      onClick={fermerInfobulle}
+                      onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
+                      onMouseLeave={fermerInfobulle}
+                      onFocus={(e) => entrerSurvol(m, e.currentTarget)}
+                      onBlur={(e) => {
+                        if (
+                          !(
+                            e.relatedTarget instanceof Node &&
+                            e.currentTarget.contains(e.relatedTarget)
+                          )
+                        ) {
+                          fermerInfobulle();
+                        }
+                      }}
+                    >
                       {/* Même structure que la grille du catalogue
                           (`.manga` > `.manga-open` > `.cover` + `.label`) : la
                           géométrie vient du même CSS, donc elle ne peut pas

@@ -5878,3 +5878,43 @@ il se dit « jamais exécuté » tant que ce n'est pas fait.
 - `apps/desktop/app/globals.css` : `.une-corps` (grande carte + sélecteur côte à côte), `.une-selector` en grille de 2 colonnes de 64 px, repli sous 700 px.
 - Portes (`apps/desktop`) : `typecheck`, `lint` (0 erreur / 5 avertissements), `i18n:check`, `hooks:check`, `styles:check`, `pages:check`, `perso:check`, `lecteur:check`, `arrondi:check`, `ipc:check`, `moteur:check`, `chemins:check`, `libellés:check`, `français:check`, `test` 242/242 et `build` : vertes.
 - Harnais `.mesures/apercu-refonte-accueil.mjs` : passe ratée → cartes conservées (une=1, grille=19) ; état vide → bandeau + message visibles ; 0 erreur console ; 0 px de débordement (480 et 360 px inclus).
+
+## 2026-12-19 - Parseurs amont 82591e00 : migration de l'API du moteur, MANGASORIGINES sur mangaskai.com
+
+### Mini-plan
+
+1. Mesurer la cause : MANGASORIGINES est un parseur amont ; le site mangas-origines.fr ne sert plus qu'une page de déménagement, et l'amont a déjà réécrit la source pour mangaskai.com (commit 15018160 du 2026-12-13).
+2. Monter l'épingle des parseurs (`b4df40e9` → `82591e00`) et lire les erreurs de compilation : 71 dans 5 fichiers, dues à la restructuration amont du 2026-11-13 (contrat séparé, `ParsersBundle`, `@DirectParsersAccess`).
+3. Migrer le moteur vers `MangaLoaderContext.parsers` / `ParserMangaSource` : `EngineContext.parsers = ParsersBundleImpl` (seul point de départ autorisé), résolution des noms par `parsers.findSource`, liste par `parsers.sources`, types des pools.
+4. Migrer les tests par un utilitaire qui passe par le même paquet (`sourceDe` / `sourcesTest`), régénérer le fichier de vérification Gradle avec `--refresh-dependencies`, reconstruire `dist/` et vérifier la source par la sonde profonde.
+
+### Résultats
+
+- `engine/build.gradle.kts` : épingle `com.github.Kotatsu-Redo:kotatsu-parsers-redo:82591e00` (JAR construit à la demande par JitPack : 10 433 969 octets).
+- `engine/src/main/kotlin/org/tatami/engine/EngineContext.kt` : `override val parsers: ParsersBundle = ParsersBundleImpl`, avec un `@OptIn(DirectParsersAccess::class)` documenté (démarrer de la copie compilée est le seul usage permis).
+- `Main.kt`, `ParserPool.kt`, `Server.kt`, `SourceLocaleIndex.kt` : plus aucune référence à l'enum compilée ; `parseSource(context, nom)` résout contre les parseurs en service, `validerSourcePourCookies` reçoit le contexte, les types de pool prennent `ParserMangaSource`.
+- Tests : `SourcesTest.kt` (`sourceDe`, `sourcesTest`) et 28 références migrées dans 5 fichiers.
+- Preuves d'exécution (dossier `engine`) : `gradle compileKotlin compileTestKotlin` vert ; `gradle test --rerun-tasks` → BUILD SUCCESSFUL, **226 tests, 0 échec, 0 erreur**, 43 fichiers XML, 6 tâches exécutées ; `gradle --write-verification-metadata sha256 build --refresh-dependencies` vert (le fichier de vérification gagne les entrées du nouveau JAR sans en perdre).
+- `scripts/build-engine.ps1` : `OK: engine/dist/tatami-engine (69,9 Mo)`, `dist/.../lib` ne contient plus que `kotatsu-parsers-redo-82591e00.jar`.
+- Sonde : `scripts/sonde-sources.mjs --sources MANGASORIGINES --deep` → **MANGASORIGINES OK** (ACTIF), c'est-à-dire catalogue, fiche, chapitres, pages et image servis depuis mangaskai.com.
+- Limite : la vérification porte sur l'export et le moteur ; l'application n'a pas été rejouée à la main sur cette source après la reconstruction (elle est relancée). Aucun commit créé.
+
+## 2026-12-19 - Démarrage du moteur en cache, « Charger plus » en un clic, animations
+
+### Mini-plan
+
+1. Mesurer le premier `list_sources` (le plus gros coût visible du démarrage) et tenter d'instancier les parseurs en parallèle.
+2. Garder ce qui gagne : cache disque du catalogue natif, clé = révision des parseurs + surcharges de domaine, dossier fourni par Rust (`TATAMI_CACHE_DIR`).
+3. Corriger « Charger plus » qui exigeait deux clics, et donner des animations aux écrans refaits.
+4. Vérifier portes et harnais, puis committer.
+
+### Résultats
+
+- Mesure du premier `list_sources` : **5,5 s** avant. Parallélisation des 1 396 instanciations : **5,53 s**, aucun gain (le coût est le chargement des classes) → retirée. Cache disque : **4,8 s** au premier lancement (écrit 112 Ko), **2,78 s** ensuite. Le reste est l'initialisation de l'énumération amont.
+- `engine/.../Server.kt` : `PARSERS_VERSION` corrigé en `82591e00` (oubli de la migration précédente) ; lecture/écriture du cache bornée par `SurchargeDomaine.empreinte()`.
+- `apps/desktop/src-tauri/src/pagecache.rs` : `dossier_cache()` unique, utilisé par `main.rs` et passé au sidecar par `supervisor.rs`.
+- « Charger plus » : la passe relance un second tirage si le premier n'apporte que des doublons (les offsets avancent à chaque passe), au lieu de rendre la main sur un toast.
+- `clear_history` n'était plus appelé nulle part après la réduction de l'accueil : le test `aucune_commande_tauri_nest_morte` l'a nommé, et « Vider l'historique » vit désormais dans Mes Lectures.
+- Animations (tokens existants, neutralisées en `prefers-reduced-motion`) : entrée en cascade des cartes de découverte, glissement du bloc « À la une » au changement de série, entrée du panneau de Paramètres, pop de la pastille de chapitres, soulèvement de la miniature sélectionnée.
+- Portes : front `typecheck`, `lint` (0 erreur / 5 avertissements), `i18n:check` (488 clés), `hooks:check`, `styles:check`, `pages:check`, `test` 242/242, `build` verts ; moteur `gradle test --rerun-tasks` 226 tests, 0 échec ; Rust `cargo test` 287 + 23 + 1 tests, 0 échec, `cargo fmt --check` vert (clippy : seule erreur préexistante `download.rs:120`, thème hors périmètre, non touchée).
+- Harnais `.mesures/apercu-refonte-accueil.mjs` : a-la-une + infos, clic de sélection, comptes de chapitres bornés (15/19), charger-plus 19 → 40, toast « rien » sur échec simulé, lecteur, retours à la source, Paramètres, 0 erreur console, 0 px de débordement.

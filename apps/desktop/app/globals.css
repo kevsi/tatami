@@ -1502,6 +1502,10 @@ main select option {
   color: var(--sur-voile);
   background: var(--pastille-fond);
   border-top-left-radius: var(--r-sm);
+  /* Une information, jamais une commande : sans ceci, un clic sur le nombre
+     s'arrêtait sur la pastille au lieu d'ouvrir la carte en dessous
+     (mesuré le 2026-12-19 sur l'accueil). */
+  pointer-events: none;
 }
 
 /* Contenu servi sous « Contenu affiché : SUGGESTIVE » quand la source ne
@@ -1924,19 +1928,52 @@ main select option {
   padding-bottom: 0;
 }
 
-.reader-bar {
+/* Dock d'outils : pilule en surimpression en bas du lecteur. Hors du flux,
+   donc son apparition/disparition ne redimensionne pas la bande (un saut de
+   mise en page au premier pixel de défilement se verrait). */
+.reader-dock {
+  position: fixed;
+  left: 50%;
+  bottom: var(--s3);
+  transform: translateX(-50%);
+  z-index: 60;
   display: flex;
   align-items: center;
-  gap: var(--s3);
+  justify-content: center;
+  gap: var(--s2);
   /* Les contrôles se multiplient (mode, double page, ajustement, sens, zoom,
      saut de page) : sur une fenêtre étroite ils passent à la ligne. */
   flex-wrap: wrap;
-  padding: 12px var(--s5);
-  border-bottom: 1px solid var(--line-soft);
-  background: var(--reader-bg);
+  max-width: min(96vw, 1200px);
+  padding: var(--s2) var(--s3);
+  background: var(--surface);
+  border: 1.5px solid var(--line-soft);
+  border-radius: var(--r-pill);
+  box-shadow: var(--shadow);
+  animation: dock-entree var(--duree) var(--ease-ressort);
+}
+
+/* Apparition au retour (le clic ramène le dock) : le retrait, lui, est
+   immédiat, parce que l'élément est démonté. */
+@keyframes dock-entree {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 12px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader-dock {
+    animation: none;
+  }
 }
 
 .reader-progress {
+  order: 1;
   height: 3px;
   width: 100%;
   background: var(--line-soft);
@@ -1947,24 +1984,6 @@ main select option {
   height: 100%;
   background: var(--accent);
   transition: width 0.18s ease;
-}
-
-.reader-title {
-  font-family: var(--font-ui);
-  font-size: var(--t-md);
-  font-weight: 700;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 320px;
-}
-
-.reader-tools {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  margin-left: auto;
-  flex-wrap: wrap;
 }
 
 /* Bilan des pages que la source ne sert pas (mesuré le 2026-10-09 : un
@@ -2179,6 +2198,7 @@ main select option {
    aucune taille n'est écrite ici, donc les deux fichiers ne peuvent pas
    diverger (même leçon que la constante partagée entre deux langages). */
 .reader-corps {
+  order: 2;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -3575,7 +3595,6 @@ main select option {
   padding-left: 0;
   padding-right: 0;
 }
-.reader.pleine-largeur .reader-bar,
 .reader.pleine-largeur .reader-nav {
   padding-left: var(--s5);
   padding-right: var(--s5);
@@ -3603,7 +3622,7 @@ main select option {
 
 /* La barre de navigation du lecteur : deux fleches discretes, a cote du
    signet (demande de l'utilisateur). */
-.reader-bar .seg[aria-label] {
+.reader-dock .seg[aria-label] {
   flex: none;
 }
 
@@ -3857,6 +3876,11 @@ main select option {
 .settings-nav {
   position: sticky;
   top: var(--s3);
+  /* 17 rubriques dépassent la hauteur d'une fenêtre de 800 px : sans plafond,
+     le sommaire collé laissait ses dernières entrées et sa note sous le pli,
+     inatteignables. Le défilement vit dans cette colonne, pas dans la page. */
+  max-height: calc(100vh - var(--s5));
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3867,26 +3891,63 @@ main select option {
   box-shadow: var(--card-halo);
 }
 
-.settings-nav-titre {
-  margin: 0 0 var(--s2);
+/* Grand titre de la maquette (« RÉGLAGES »), en capitales. */
+.settings-titre {
+  margin: 0 0 var(--s3);
   font-family: var(--font-ui);
-  font-size: var(--t-md);
+  font-size: var(--t-titre);
   font-weight: 700;
-  color: var(--text-2);
+  line-height: 1.05;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
 }
 
+.settings-recherche {
+  margin-bottom: var(--s3);
+}
+
+.settings-liens {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-vide {
+  margin: var(--s2) 0 0;
+  font-size: var(--t-sm);
+}
+
+.settings-nav-note {
+  margin: var(--s3) 0 0;
+  font-size: var(--t-xs);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+/* Un bouton, pas un lien : depuis le 2026-12-19 les rubriques s'affichent une
+   par une (pas de défilement), donc elles changent d'état et ne naviguent pas.
+   `text-align: left` et la largeur pleine viennent du reset de `<button>` qui
+   ne les donne pas. */
 .settings-lien {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  width: 100%;
   padding: var(--s2) var(--s3);
   border-radius: var(--r-sm);
-  text-decoration: none;
+  text-align: left;
   transition: background var(--duree-rapide) ease;
 }
 
 .settings-lien:hover {
   background: var(--surface-2);
+}
+
+/* Rubrique affichée : pastille de surface relevée, comme la maquette. */
+.settings-lien[aria-current] {
+  background: var(--surface-2);
+  border-radius: var(--r);
+  box-shadow: var(--card-halo);
 }
 
 .settings-lien-titre {
@@ -3908,9 +3969,30 @@ main select option {
   min-width: 0;
 }
 
-/* Le panneau visé par un lien naît sous la barre de titre, pas dessous. */
-.settings-panneaux .panel[id] {
-  scroll-margin-top: var(--s5);
+/* Panneaux d'une section à la fois : carte arrondie sans barre d'accent (la
+   maquette du 2026-12-19 n'en a pas), titre de section en grand. */
+.settings-panneaux .panel {
+  border-left: 1.5px solid var(--line-soft);
+  border-radius: var(--r-lg);
+}
+
+.settings-panneaux .panel h2 {
+  font-size: var(--t-statine);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+/* Lignes de réglage : libellé à gauche, valeur à droite, filet entre elles.
+   `space-between` seulement quand le contrôle est un `<select>` : un champ
+   texte doit rester pleine largeur. */
+.settings-panneaux .panel .field,
+.settings-panneaux .panel .switch-row {
+  padding: var(--s2) 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.settings-panneaux .panel .field:has(select) {
+  justify-content: space-between;
 }
 
 @media (max-width: 900px) {
@@ -3999,6 +4081,35 @@ main select option {
 
 .une-src {
   font-size: var(--t-sm);
+}
+
+/* Lignes d'information de la grande carte (statut, auteur, genres, note) et
+   résumé : de quoi remplir la carte sans en faire une fiche. */
+.une-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--t-sm);
+  color: var(--text-2);
+}
+
+.une-meta-ligne b {
+  margin-right: var(--s1);
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.une-desc {
+  margin: 0;
+  font-family: var(--font-livre);
+  font-size: var(--t-sm);
+  line-height: 1.5;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
 }
 
 .une-open {
@@ -4099,4 +4210,105 @@ main select option {
 
 .dec-large .thumb {
   aspect-ratio: 4 / 3;
+}
+
+/* « Charger plus » : centré sous la grille, une passe à la fois. */
+.dec-plus {
+  display: block;
+  margin: var(--s3) auto 0;
+}
+
+/* ---------------- Animations (2026-12-19) ----------------
+   Toutes sur les durées et courbes déjà déclarées en tokens ; neutralisées
+   sous `prefers-reduced-motion`. */
+
+/* Entrée en cascade des cartes de découverte (le délai vient du rendu). */
+@keyframes carte-entree {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.dec-grid .manga {
+  animation: carte-entree var(--duree) var(--ease-ressort) both;
+}
+
+/* Changement de série mise en avant : le bloc d'information glisse. */
+@keyframes une-apparait {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.une-info {
+  animation: une-apparait var(--duree) var(--ease-ressort);
+}
+
+/* Changement de rubrique des Paramètres : le panneau entre. */
+@keyframes panneau-entree {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.settings-panneaux .panel:not([hidden]) {
+  animation: panneau-entree var(--duree-rapide) ease;
+}
+
+/* Pastille du nombre de chapitres : un petit pop quand le compte arrive. */
+@keyframes pastille-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.card-count {
+  animation: pastille-pop var(--duree-rapide) var(--ease-ressort);
+}
+
+/* La miniature sélectionnée se soulève un peu. */
+.une-mini.on {
+  transform: translateY(-2px) scale(1.04);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dec-grid .manga,
+  .une-info,
+  .settings-panneaux .panel:not([hidden]),
+  .card-count {
+    animation: none;
+  }
+
+  .une-mini.on {
+    transform: none;
+  }
+}
+
+/* Pastille du nombre de chapitres sur l'accueil : à l'accent, elle se lit
+   comme un compteur au lieu de se fondre dans le bandeau du titre (demandé
+   le 2026-12-19). Le catalogue garde la sienne sombre sur la couverture. */
+.dec-grid .card-count,
+.une-carte .card-count {
+  background: var(--accent);
+  color: var(--accent-ink);
 }

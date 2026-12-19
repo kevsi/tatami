@@ -30,11 +30,15 @@ export type LecteurBarreProps = {
   marque: boolean;
   pleinEcran: boolean;
   railOuvert: boolean;
+  /** Faux pendant le défilement : le dock est démonté, pas seulement masqué. */
+  dockVisible: boolean;
   zoom: number;
   pageJump: string;
   readerLoading: boolean;
   setPageJump: Dispatch<SetStateAction<string>>;
   closeReader: () => void;
+  /** Quitte le lecteur et rouvre la grille de la source. */
+  retourSource: () => void;
   basculerSignet: () => void;
   scrollToPage: (index: number) => void;
   basculerPleinEcran: () => void;
@@ -57,11 +61,13 @@ export function LecteurBarre({
   marque,
   pleinEcran,
   railOuvert,
+  dockVisible,
   zoom,
   pageJump,
   readerLoading,
   setPageJump,
   closeReader,
+  retourSource,
   basculerSignet,
   scrollToPage,
   basculerPleinEcran,
@@ -72,28 +78,42 @@ export function LecteurBarre({
   t,
 }: LecteurBarreProps) {
   return (
-    <header className="reader-bar">
-      <button className="btn btn-ghost" onClick={closeReader}>
-        {'←'} {t('nav.chapitres')}
-      </button>
-      <span className="reader-title">
-        {titre} · {chapterLabel(chapter)}
-      </span>
+    <>
+      {/* Plus d'en-tête nommé au-dessus de la lecture (demandé le
+          2026-12-19) : la page reste nue, et le retour à la fiche vit dans le
+          dock, en première position. */}
+      {/* Dock d'outils au bas du lecteur, en surimpression. Défilement de la
+          bande le range (`dockVisible` faux), clic dans la zone de lecture le
+          ramène : lire ne demande pas de boutons sous les yeux. */}
+      {dockVisible && (
+      <div className="reader-dock" role="toolbar" aria-label={t('lecteur.navigation')}>
+        <button
+          className="seg-btn"
+          data-action="retour-fiche"
+          onClick={closeReader}
+          aria-label={t('lecteur.retour.fiche')}
+          title={titre ? `${t('lecteur.retour.fiche')} · ${titre}` : t('lecteur.retour.fiche')}
+        >
+          {'←'} {t('lecteur.retour.fiche')}
+        </button>
+        <button
+          className="seg-btn"
+          data-action="retour-source"
+          onClick={retourSource}
+          aria-label={t('lecteur.retour.source')}
+          title={t('lecteur.retour.source')}
+        >
+          {'←'} {t('lecteur.retour.source')}
+        </button>
 
-      {/* Sans cette mention, impossible de savoir si l'affichage vient du
-          disque ou du site — donc si une coupure réseau cassera la lecture.
-          Cette information change tout pour l'utilisateur. */}
-      {horsLigne && (
-        <span className="reader-offline" title={t('telechargements.lecture.horsligne')}>
-          {t('lecteur.horsligne')}
-        </span>
-      )}
-
-      {/* Le compteur de pages vivait ici en plus du champ « Page n / total »
-          plus bas : deux fois la même information, et ~60 px de barre.
-          Il ne reste que le champ, qui est aussi le seul à permettre
-          d'aller à une page précise. */}
-      <div className="reader-tools">
+        {/* Sans cette mention, impossible de savoir si l'affichage vient du
+            disque ou du site — donc si une coupure réseau cassera la lecture.
+            Cette information change tout pour l'utilisateur. */}
+        {horsLigne && (
+          <span className="reader-offline" title={t('telechargements.lecture.horsligne')}>
+            {t('lecteur.horsligne')}
+          </span>
+        )}
         {/* Bilan des pages que la source ne sert pas.
             *
             * Le compteur seul ne suffit pas : il se lit comme un compteur
@@ -263,6 +283,7 @@ export function LecteurBarre({
           <span className="muted">/ {totalPages}</span>
         </form>
       </div>
-    </header>
+      )}
+    </>
   );
 }

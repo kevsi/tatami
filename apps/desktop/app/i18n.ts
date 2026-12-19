@@ -321,6 +321,7 @@ const FR = {
 
   // --- Accueil
   "accueil.incognito": "Incognito",
+  "accueil.vider.historique": "Vider l’historique",
   "accueil.incognito.note":
     "Masque de l'accueil (reprise, signets, favoris) les titres classés adultes par leur source ou repérés par un mot-clé. Ils restent accessibles en recherche.",
   "accueil.reprendre": "Reprendre",
@@ -364,6 +365,8 @@ const FR = {
     "Hors ligne — lu dans le fichier téléchargé",
   "telechargements.lecture.lancer": "Lire",
   "lecteur.navigation": "Changer de page",
+  "lecteur.retour.fiche": "Revenir à la fiche",
+  "lecteur.retour.source": "Retour à la source",
   "lecteur.haut": "Revenir au début du chapitre",
   "lecteur.page.precedente": "Page précédente",
   "lecteur.page.suivante": "Page suivante",
@@ -641,7 +644,6 @@ const FR = {
   // échappait. Les vingt chaînes ci-dessous étaient affichées en français, en
   // dur, dans les deux langues. Elles sont ici parce que la porte a été réécrite
   // en AST (`scripts/check-francais-dur.mjs`), pas parce qu'un audit les a aimées.
-  "nav.chapitres": "Chapitres",
   "fiche.categorie": "Catégorie",
   "lecteur.page.intitre": "Page",
   "chapitre.pick.derniers": "{n} derniers",
@@ -694,6 +696,9 @@ const FR = {
     "Les séries de « À la une » et de la grille de découverte sont tirées au hasard parmi ces sources. Décochez une source pour l’exclure.",
   "accueil.reglages.compte": "{actives} sur {total} sources",
   "accueil.reglages.reinitialiser": "Tout réactiver",
+  "accueil.reglages.desactiver": "Tout désactiver",
+  "accueil.reglages.filtrer": "Filtrer les sources…",
+  "accueil.reglages.aucune": "Aucune source ne correspond à ce filtre.",
   "accueil.une.titre": "À la une",
   "accueil.une.choisir": "Choisir le webtoon mis en avant",
   "accueil.une.selection": "Mettre {titre} en avant",
@@ -701,8 +706,13 @@ const FR = {
   "accueil.decouverte.titre": "Découverte",
   "accueil.decouverte.sous.titre": "Tirée au hasard de vos sources",
   "accueil.decouverte.chargement": "Chargement de la découverte.",
+  "accueil.decouverte.plus": "Charger plus",
+  "accueil.decouverte.plus.rien": "Aucune nouvelle série pour ce tirage.",
   "accueil.decouverte.vide":
     "Aucune série découverte pour l’instant. Vérifiez les sources de l’accueil dans les paramètres.",
+  "reglages.sidebar.chercher": "Chercher un réglage",
+  "reglages.sidebar.note": "Les réglages sont enregistrés sur cet appareil.",
+  "reglages.sidebar.aucune": "Aucun réglage ne correspond.",
 } as const;
 
 type Cle = keyof typeof FR;
@@ -985,6 +995,8 @@ const EN: Record<Cle, string> = {
     "Offline — read from the downloaded file",
   "telechargements.lecture.lancer": "Read",
   "lecteur.navigation": "Change page",
+  "lecteur.retour.fiche": "Back to details",
+  "lecteur.retour.source": "Back to the source",
   "lecteur.haut": "Back to the start of the chapter",
   "lecteur.page.precedente": "Previous page",
   "lecteur.page.suivante": "Next page",
@@ -1058,6 +1070,7 @@ const EN: Record<Cle, string> = {
   "telechargements.file.reprendre": "Resume the queue",
   "telechargements.file.abandonner": "Abandon the queue",
   "accueil.incognito": "Incognito",
+  "accueil.vider.historique": "Clear history",
   "accueil.incognito.note":
     "Hides adult-rated or keyword-flagged titles from Home (resume, bookmarks, favourites). They stay reachable through search.",
   "accueil.reprendre": "Resume",
@@ -1260,7 +1273,6 @@ const EN: Record<Cle, string> = {
     "The database is in memory: favourites and history will not be persisted.",
 
   // Contreparties des seize clés ajoutées au dictionnaire FR le 2026-10-15.
-  "nav.chapitres": "Chapters",
   "fiche.categorie": "Category",
   "lecteur.page.intitre": "Page",
   "chapitre.pick.derniers": "Last {n}",
@@ -1312,6 +1324,9 @@ const EN: Record<Cle, string> = {
     "Series in Featured and the discovery grid are randomly drawn from these sources. Uncheck a source to exclude it.",
   "accueil.reglages.compte": "{actives} of {total} sources",
   "accueil.reglages.reinitialiser": "Enable all",
+  "accueil.reglages.desactiver": "Disable all",
+  "accueil.reglages.filtrer": "Filter sources…",
+  "accueil.reglages.aucune": "No source matches this filter.",
   "accueil.une.titre": "Featured",
   "accueil.une.choisir": "Choose the featured webtoon",
   "accueil.une.selection": "Feature {titre}",
@@ -1319,8 +1334,13 @@ const EN: Record<Cle, string> = {
   "accueil.decouverte.titre": "Discovery",
   "accueil.decouverte.sous.titre": "Randomly drawn from your sources",
   "accueil.decouverte.chargement": "Loading discovery.",
+  "accueil.decouverte.plus": "Load more",
+  "accueil.decouverte.plus.rien": "No new series in this draw.",
   "accueil.decouverte.vide":
     "No series discovered yet. Check the home sources in the settings.",
+  "reglages.sidebar.chercher": "Search settings",
+  "reglages.sidebar.note": "Settings are stored on this device.",
+  "reglages.sidebar.aucune": "No setting matches.",
 };
 
 const DICTIONNAIRES: Record<Lang, Record<Cle, string>> = { fr: FR, en: EN };

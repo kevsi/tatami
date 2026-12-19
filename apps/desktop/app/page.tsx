@@ -644,6 +644,15 @@ const MAJ_DERNIER_KEY = 'tatami.updater.dernier';
 const EVT_MAJ_PROGRESSION = 'mise-a-jour://progression';
 const RECENT_LIMIT = 24;
 
+/** Délai maximal d'une requête de découverte de l'accueil : c'est du trafic
+ *  de fond, et le réglage utilisateur peut aller à 60 s. Mesuré le
+ *  2026-12-19 sur l'app réelle : 2 réponses pour 11 requêtes, donc une passe
+ *  pouvait durer une minute et un clic ressemblait à une panne. */
+const DELAI_DECOUVERTE_S = 20;
+
+/** Écart d'apparition entre deux cartes de la découverte (cascade bornée). */
+const DELAI_CASCADE_MS = 35;
+
 function loadPrefs(): {
   pageSize: number;
   enabled: string[] | null;
@@ -1543,6 +1552,10 @@ export default function Home() {
   // source, pagination, filtres). Un rafraîchissement d'arrière-plan revenu
   // après une nouvelle génération décrit une grille qui n'est plus à l'écran.
   const catalogueGen = useRef(0);
+  // Source à laquelle appartient la grille `latest` affichée. `selected` seul
+  // ne le dit pas : ouvrir une fiche pose `selected` sans recharger la grille
+  // (mesuré le 2026-12-19, retour à la source vide).
+  const grilleSource = useRef<string | null>(null);
   /** Les pages d'un chapitre, une seule requête à la fois (cf. `pagesEnVol`).
    *  Met les caches mémoire à jour au passage — l'appelant décide de ce qu'il
    *  en fait (ouvrir le lecteur, pré-charger). */
@@ -1780,10 +1793,24 @@ export default function Home() {
   // Sources retenues pour le tirage (`null` = toutes, même convention que la
   // liste blanche du catalogue). Lues au montage — voir l'effet plus bas.
   const [sourcesAccueil, setSourcesAccueil] = useState<string[] | null>(null);
+  // Filtre des chips du panneau « Découverte de l'accueil » : 1 388 sources
+  // ne se parcourent pas à l'œil.
+  const [filtreSourceAccueil, setFiltreSourceAccueil] = useState('');
+  // Rubrique des Paramètres affichée. Une section à la fois (demandé le
+  // 2026-12-19 : « pas de défilement, section par section ») : les panneaux
+  // restent montés (leurs effets d'ouverture dépendent de `tab`), mais un seul
+  // est visible.
+  const [sectionActive, setSectionActive] = useState('contenu');
   // Cartes tirées au hasard : les premières deviennent « À la une », la suite
   // alimente la grille de découverte bornée.
   const [cartesDecouverte, setCartesDecouverte] = useState<Manga[]>([]);
   const [decouverteCharge, setDecouverteCharge] = useState(false);
+  // Passe supplémentaire demandée par « Charger plus » : la grille s'allonge
+  // au lieu d'être remplacée (demandé le 2026-12-19).
+  const [decouvertePlusEnCours, setDecouvertePlusEnCours] = useState(false);
+  // Recherche du sommaire des Paramètres (interface inspirée de la maquette
+  // du 2026-12-19 : un champ en tête de la barre latérale).
+  const [rechercheReglage, setRechercheReglage] = useState('');
   // Petite carte cliquée dans « À la une » : elle devient la grande carte.
   const [uneIndex, setUneIndex] = useState(0);
   // Génération du tirage : la réponse d'une passe partie avant une nouvelle
@@ -1793,6 +1820,25 @@ export default function Home() {
   // Sélection de la dernière passe terminée : distingue « même intention,
   // tirage raté » (on garde les cartes) d'un changement voulu (on remplace).
   const selectionRef = useRef<string | null>(null);
+  // Miroir de la liste affichée : une passe terminée décide hors rendu si elle
+  // apporte du neuf, et lire l'état dans sa closure donnerait une valeur
+  // périmée (même motif que `ficheOuverte`).
+  const cartesLues = useRef<Manga[]>([]);
+  // Prochain offset par source pour « Charger plus » : sans lui, chaque clic
+  // redemandait la première page et ne pouvait jamais rien ajouter.
+  const offsetsPlus = useRef(new Map<string, number>());
+  // Nombre de chapitres par carte de découverte (demandé le 2026-12-19),
+  // partagé avec les cartes du catalogue par le cache `tatami.recent` : une
+  // série déjà comptée ailleurs s'affiche tout de suite. Clé absente = compte
+  // inconnu, et la pastille n'est pas rendue.
+  const [comptesDecouverte, setComptesDecouverte] = useState<Record<string, number>>({});
+  const comptesEnVol = useRef(new Set<string>());
+  // Cartes de découverte dans la fenêtre de lecture (avec marge), relues au
+  // plus une fois par seconde : le comptage des chapitres s'y borne, sinon
+  // chaque passe demandait `chapters` pour les 24+ cartes d'un coup (mesuré
+  // le 2026-12-19 : 241 appels `chapters`, médiane 4 s). Même motif que
+  // `clesVisibles` du catalogue.
+  const [fenetreDecouverte, setFenetreDecouverte] = useState<string[]>([]);
   // Les grandes cartes « À la une » sont les premières du tirage ; la suite
   // alimente la grille. Tous ces dérivés sont des **calculs du rendu** — aucun
   // état intermédiaire à recopier (leçon du `setState` dans un effet, §14).
@@ -1807,6 +1853,28 @@ export default function Home() {
     () => repartirTaillesCartes(cartesGrille.length),
     [cartesGrille],
   );
+  // Détails de la série mise en avant : la grande carte n'a d'abord que son
+  // titre, et une carte presque vide ne dit rien. Une requête `details` par
+  // série, gardée ici (clé `source|url`) pour ne pas la refaire au va-et-vient.
+  const [uneInfos, setUneInfos] = useState<Record<string, Manga>>({});
+  const uneCle = uneCourante ? `${uneCourante.source}|${uneCourante.url}` : null;
+  const uneDetails = uneCle ? (uneInfos[uneCle] ?? null) : null;
+  // Sources que l'application propose vraiment : la liste blanche du
+  // catalogue (`enabled`, `null` = toutes) moins celles écartées en base
+  // (`sourcesOff`). La découverte tire parmi elles seulement : mesuré le
+  // 2026-12-19, elle tirait dans les 1 388 sources dont 975 venaient d'être
+  // désactivées, et chaque tirage mort immobilisait un travailleur du moteur
+  // jusqu'à 20 s pour ne rien rendre.
+  const sourcesActives = useMemo(
+    () =>
+      sources.filter(
+        (s) =>
+          !sourcesOff.includes(s.name) && (enabled === null || enabled.includes(s.name)),
+      ),
+    [sources, sourcesOff, enabled],
+  );
+  // Signature de la passe en vol : une même intention ne se relance pas.
+  const decouverteEnVol = useRef<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryItem | null>(null);
   /** Chapitre lu prêt à être supprimé (confirmation en attente). */
   const [nettoyage, setNettoyage] = useState<{
@@ -2123,6 +2191,11 @@ export default function Home() {
   // déjà posé sur `.webtoon`).
   const railRef = useRef<HTMLElement | null>(null);
   const [railOuvert, setRailOuvert] = useState(true);
+  // Dock d'outils du lecteur : il s'efface pendant le défilement (on lit, on
+  // ne clique pas) et revient au clic dans la zone de lecture (demandé le
+  // 2026-12-19). Un booléen suffit : le dock est monté/démonté, donc rien
+  // d'invisible ne reste focusable.
+  const [dockLecteur, setDockLecteur] = useState(true);
   // Défilement du rail : il pilote la **fenêtre de tuiles montées** (le rail
   // est virtualisé comme la bande — Killer Peter porte 303 pages, et les
   // monter toutes ferait 303 boutons redessinés à chaque changement de page).
@@ -3001,76 +3074,267 @@ export default function Home() {
   }, []);
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  /** Une passe de découverte : tire les sources, demande leur catalogue et
-   *  assemble la liste bornée (module `lib/accueil-decouverte.ts`). Les échecs
-   *  sont ignorés — une source morte ou derrière un challenge ne doit pas
-   *  priver l'accueil des autres. C'est du trafic de fond : chaque requête
-   *  passe par la porte de politesse partagée (`attendreTourAutomatique`),
-   *  comme la marche des derniers chapitres. */
-  const chargerDecouverte = useCallback(async () => {
-    const generation = ++decouverteGen.current;
-    setDecouverteCharge(true);
-    // Une passe est « la même intention » que la précédente tant que la
-    // sélection configurée n'a pas changé : c'est cette comparaison qui
-    // autorise à garder les cartes d'une passe ratée (deux tirages au hasard
-    // diffèrent forcément, la sélection non). Un changement de sélection,
-    // lui, remet l'écran à zéro exprès.
-    const cleSelection = JSON.stringify(sourcesAccueil);
-    const selectionChangee = selectionRef.current !== cleSelection;
-    selectionRef.current = cleSelection;
-    let assemblees: Manga[] = [];
-    // Deux tirages au plus : le premier peut tomber sur des sources mortes
-    // (mesuré le 2026-12-19 : 9 échecs sur 12 requêtes), et un accueil vide
-    // n'a aucune valeur. Le second tirage n'a lieu que si le premier n'a rien
-    // rendu, donc le cas nominal reste une seule passe de 6 requêtes.
-    for (let essai = 0; essai < 2 && assemblees.length === 0; essai++) {
-      const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sources, ACCUEIL_SOURCES_MAX);
-      if (sourcesCiblees.length === 0) break;
-      const listes = await Promise.allSettled(
-        sourcesCiblees.map(async (nom) => {
-          await attendreTourAutomatique(nom);
-          const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', {
-            source: nom,
-            offset: 0,
-            // Chaque source peut fournir de quoi remplir la grille entière :
-            // la borne porte sur l'assemblage, pas sur la collecte.
-            limit: ACCUEIL_CARTES_MAX,
-            query: '',
-            tags: [],
-            contentRating: rating === 'ALL' ? '' : rating,
-            timeoutSecs: listTimeout,
-          });
-          return r.list ?? [];
-        }),
-      );
-      // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
-      // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
-      if (generation !== decouverteGen.current) return;
-      const listesRecues = listes
-        .filter((r): r is PromiseFulfilledResult<Manga[]> => r.status === 'fulfilled')
-        .map((r) => r.value);
-      assemblees = assemblerDecouverte(listesRecues, (m) => `${m.source}|${m.url}`);
-    }
-    if (generation !== decouverteGen.current) return;
-    // **Une passe ratée n'efface pas une bonne passe.** Mesuré le 2026-12-19
-    // sur l'application réelle : la seconde passe (déclenchée à l'arrivée des
-    // 1 388 sources) retirait 6 sources au hasard, dont assez de mortes pour
-    // rendre une liste vide — et l'accueil, rempli juste avant, redevenait
-    // vide : « l'accueil n'a pas changé ». Une liste vide ne remplace donc
-    // jamais une liste non vide pour la même sélection ; un changement de
-    // sélection, lui, remet l'écran à zéro exprès.
-    setCartesDecouverte((precedentes) =>
-      selectionChangee || assemblees.length > 0 ? assemblees : precedentes,
+  /** Un tirage : demande le catalogue de `noms` sources et assemble la liste
+   *  bornée (module `lib/accueil-decouverte.ts`). Les échecs sont ignorés —
+   *  une source morte ou derrière un challenge ne doit pas priver l'accueil
+   *  des autres. C'est du trafic de fond : chaque requête passe par la porte
+   *  de politesse partagée (`attendreTourAutomatique`), comme la marche des
+   *  derniers chapitres. */
+  const demanderCartes = useCallback(async (noms: readonly string[], avancer = false): Promise<Manga[]> => {
+    const listes = await Promise.allSettled(
+      noms.map(async (nom) => {
+        await attendreTourAutomatique(nom);
+        // « Charger plus » avance dans chaque source au lieu de redemander sa
+        // première page : mesuré le 2026-12-19 sur l'app réelle, une sélection
+        // d'une seule source renvoyait toujours les mêmes séries, donc le clic
+        // ne pouvait rien ajouter. L'offset ne recule jamais et ne bouge que
+        // quand la source a répondu quelque chose.
+        const offset = avancer ? offsetsPlus.current.get(nom) ?? 0 : 0;
+        const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', {
+          source: nom,
+          offset,
+          // Chaque source peut fournir de quoi remplir la grille entière :
+          // la borne porte sur l'assemblage, pas sur la collecte.
+          limit: ACCUEIL_CARTES_MAX,
+          query: '',
+          tags: [],
+          contentRating: rating === 'ALL' ? '' : rating,
+          // Plafonné : c'est du trafic de fond, et le réglage peut aller à
+          // 60 s. Mesuré le 2026-12-19 sur l'app réelle : 2 réponses pour
+          // 11 requêtes, donc une passe pouvait rester bloquée une minute et
+          // le clic « Charger plus » semblait sans effet.
+          timeoutSecs: Math.min(listTimeout, DELAI_DECOUVERTE_S),
+        });
+        if (avancer) {
+          const recues = r.list ?? [];
+          // Une source épuisée (0 reçue) garde son offset : le faire croître
+          // indéfiniment ne rendrait rien de plus.
+          if (recues.length > 0) offsetsPlus.current.set(nom, offset + recues.length);
+          return recues;
+        }
+        return r.list ?? [];
+      }),
     );
-    setDecouverteCharge(false);
-  }, [sourcesAccueil, sources, rating, listTimeout]);
+    return assemblerDecouverte(
+      listes
+        .filter((r): r is PromiseFulfilledResult<Manga[]> => r.status === 'fulfilled')
+        .map((r) => r.value),
+      (m) => `${m.source}|${m.url}`,
+    );
+  }, [rating, listTimeout]);
+
+  /** Une passe de découverte : remplace la grille de l'accueil. */
+  const chargerDecouverte = useCallback(async () => {
+    // Une même intention ne se relance pas pendant qu'elle tourne : mesuré le
+    // 2026-12-19, `sources` étant posé en deux fois, deux passes identiques
+    // partaient et doublaient les requêtes. Une intention différente
+    // (sélection, filtre, délai) passe, et l'ancienne est jetée par la
+    // génération.
+    const clePasse = `${JSON.stringify(sourcesAccueil)}|${rating}|${listTimeout}`;
+    if (decouverteEnVol.current === clePasse) return;
+    decouverteEnVol.current = clePasse;
+    try {
+      const generation = ++decouverteGen.current;
+      setDecouverteCharge(true);
+      // Une passe est « la même intention » que la précédente tant que la
+      // sélection configurée n'a pas changé : c'est cette comparaison qui
+      // autorise à garder les cartes d'une passe ratée (deux tirages au hasard
+      // diffèrent forcément, la sélection non). Un changement de sélection,
+      // lui, remet l'écran à zéro exprès.
+      const cleSelection = JSON.stringify(sourcesAccueil);
+      const selectionChangee = selectionRef.current !== cleSelection;
+      selectionRef.current = cleSelection;
+      let assemblees: Manga[] = [];
+      // Deux tirages au plus : le premier peut tomber sur des sources mortes
+      // (mesuré le 2026-12-19 : 9 échecs sur 12 requêtes), et un accueil vide
+      // n'a aucune valeur. Le second tirage n'a lieu que si le premier n'a rien
+      // rendu, donc le cas nominal reste une seule passe de 6 requêtes.
+      for (let essai = 0; essai < 2 && assemblees.length === 0; essai++) {
+        const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sourcesActives, ACCUEIL_SOURCES_MAX);
+        if (sourcesCiblees.length === 0) break;
+        assemblees = await demanderCartes(sourcesCiblees);
+        // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
+        // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
+        if (generation !== decouverteGen.current) return;
+      }
+      if (generation !== decouverteGen.current) return;
+      // **Une passe ratée n'efface pas une bonne passe.** Mesuré le 2026-12-19
+      // sur l'application réelle : la seconde passe (déclenchée à l'arrivée des
+      // 1 388 sources) retirait 6 sources au hasard, dont assez de mortes pour
+      // rendre une liste vide — et l'accueil, rempli juste avant, redevenait
+      // vide : « l'accueil n'a pas changé ». Une liste vide ne remplace donc
+      // jamais une liste non vide pour la même sélection ; un changement de
+      // sélection, lui, remet l'écran à zéro exprès.
+      setCartesDecouverte((precedentes) =>
+        selectionChangee || assemblees.length > 0 ? assemblees : precedentes,
+      );
+      setDecouverteCharge(false);
+    } finally {
+      if (decouverteEnVol.current === clePasse) decouverteEnVol.current = null;
+    }
+  }, [sourcesAccueil, sourcesActives, rating, listTimeout, demanderCartes]);
+
+  /** « Charger plus » : une passe de plus, **ajoutée** à la grille (sans
+   *  doublons), pour la même sélection. La génération n'avance pas : une
+   *  recharge complète partie entre-temps jette cette passe.
+   *
+   *  Chaque clic coûte une passe de 6 requêtes au maximum ; le second tirage
+   *  n'a lieu que si le premier n'a rien rendu, comme pour la passe initiale. */
+  const chargerPlusDecouverte = useCallback(async () => {
+    const generation = decouverteGen.current;
+    setDecouvertePlusEnCours(true);
+    try {
+      // Jusqu'à deux passes : la première peut ne rendre que des séries déjà
+      // affichées (les sources déjà tirées renvoient la même première page),
+      // et c'était le défaut mesuré le 2026-12-19 : il fallait cliquer deux
+      // fois. La seconde passe avance dans les sources (offsetsPlus) et n'a
+      // lieu que si la première n'a rien apporté de neuf.
+      for (let essai = 0; essai < 2; essai++) {
+        const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sourcesActives, ACCUEIL_SOURCES_MAX);
+        if (sourcesCiblees.length === 0) {
+          setNotice(t('accueil.decouverte.plus.rien'));
+          return;
+        }
+        const nouvelles = await demanderCartes(sourcesCiblees, true);
+        if (generation !== decouverteGen.current) return;
+        // Ce qui est déjà affiché ne se rajoute pas : la réponse d'une source
+        // déjà tirée est identique (même URL).
+        const vues = new Set(cartesLues.current.map((m) => `${m.source}|${m.url}`));
+        const ajout = nouvelles.filter(
+          (m, i) => !vues.has(`${m.source}|${m.url}`) &&
+            nouvelles.findIndex((x) => `${x.source}|${x.url}` === `${m.source}|${m.url}`) === i,
+        );
+        if (ajout.length > 0) {
+          setCartesDecouverte((precedentes) => [...precedentes, ...ajout]);
+          return;
+        }
+      }
+      setNotice(t('accueil.decouverte.plus.rien'));
+    } finally {
+      // Toujours remis : un retour anticipé (nouvelle génération) laisserait
+      // sinon le bouton bloqué sur « chargement » jusqu'au redémarrage.
+      setDecouvertePlusEnCours(false);
+    }
+    // `t` n'est volontairement pas en dépendance : `useI18n` le recrée à
+    // chaque rendu (leçon AGENTS.md §14), et l'effet de découverte dépend de
+    // cette fonction : une dépendance instable relancerait tout le tirage.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourcesAccueil, sourcesActives, demanderCartes]);
 
   useEffect(() => {
-    // `chargerDecouverte` pose un état dès son entrée (drapeau de chargement) :
-    // la règle le signale sur l'appel, comme pour `refreshShelf` ci-dessus.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void chargerDecouverte();
   }, [chargerDecouverte]);
+
+  useEffect(() => {
+    cartesLues.current = cartesDecouverte;
+  }, [cartesDecouverte]);
+
+  // Détails de la série mise en avant. Dépend de la clé (une chaîne) et du
+  // dictionnaire déjà obtenu, jamais de `t` ni d'un objet recréé à chaque rendu.
+  // Un échec laisse la carte au titre seul, sans message : ce n'est qu'un
+  // complément d'information.
+  useEffect(() => {
+    if (!uneCle || uneInfos[uneCle]) return;
+    const m = cartesLues.current.find((x) => `${x.source}|${x.url}` === uneCle);
+    if (!m) return;
+    let annule = false;
+    void invoke<{ manga: Manga }>('details', {
+      source: m.source,
+      mangaUrl: m.url,
+      mangaTitle: m.title,
+    })
+      .then((r) => {
+        if (annule || !r.manga) return;
+        setUneInfos((prec) => ({ ...prec, [uneCle]: r.manga }));
+      })
+      .catch(() => {});
+    return () => {
+      annule = true;
+    };
+  }, [uneCle, uneInfos]);
+
+  // Fenêtre visible de la découverte, relue chaque seconde pendant que des
+  // cartes existent. Pas de `setState` synchrone : la première lecture arrive
+  // au premier tic, et le comptage des cartes au-dessus du pli n'attend que ça.
+  useEffect(() => {
+    if (cartesDecouverte.length === 0) return;
+    const lire = () => {
+      const cles: string[] = [];
+      document.querySelectorAll<HTMLElement>('.dec-grid .manga[data-manga-key]').forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.bottom > -window.innerHeight && r.top < window.innerHeight * 2) {
+          const k = el.getAttribute('data-manga-key');
+          if (k) cles.push(k);
+        }
+      });
+      setFenetreDecouverte((prec) => (prec.join('|') === cles.join('|') ? prec : cles));
+    };
+    const minuteur = window.setInterval(lire, 1000);
+    return () => window.clearInterval(minuteur);
+  }, [cartesDecouverte.length]);
+
+  // Compte les chapitres des cartes **dans la fenêtre**, deux à la fois, en
+  // passant par la porte de politesse partagée. Chaque carte est une source :
+  // le compte d'un webtoon coûte une requête `chapters`, comme la marche des
+  // cartes du catalogue, et le résultat vit dans le même cache
+  // (`tatami.recent`). Un échec ne mémorise rien : la carte reste sans
+  // pastille et pourra être retentée quand la liste changera.
+  useEffect(() => {
+    if (cartesDecouverte.length === 0) return;
+    let annule = false;
+    const cache = loadRecentCache();
+    const maintenant = Date.now();
+    // La grande carte et les miniatures ne sont pas dans `.dec-grid` : elles
+    // sont en tête de page, donc toujours autorisées.
+    const autorisees = new Set([
+      ...fenetreDecouverte,
+      ...cartesUne.map((m) => `${m.source}|${m.url}`),
+    ]);
+    const file = cartesDecouverte.filter((m) => autorisees.has(`${m.source}|${m.url}`));
+    const run = async () => {
+      let i = 0;
+      const worker = async () => {
+        while (!annule && i < file.length) {
+          const m = file[i++];
+          const cle = `${m.source}|${m.url}`;
+          // Réservation au coup par coup : un second passage de l'effet qui
+          // démarre pendant que la requête est en vol ne la double pas.
+          if (comptesEnVol.current.has(cle)) continue;
+          comptesEnVol.current.add(cle);
+          try {
+            const entree = cache[cle];
+            if (entree && maintenant - (entree.at ?? 0) <= RECENT_TTL) {
+              setComptesDecouverte((prec) =>
+                prec[cle] === entree.total ? prec : { ...prec, [cle]: entree.total },
+              );
+              continue;
+            }
+            await attendreTourAutomatique(m.source);
+            const r = await invoke<{ chapters: Chapter[] }>('chapters', {
+              source: m.source,
+              mangaUrl: m.url,
+              mangaTitle: m.title,
+            });
+            const total = (r.chapters ?? []).length;
+            cache[cle] = { total, at: Date.now() };
+            saveRecentCache(cache);
+            if (!annule) {
+              setComptesDecouverte((prec) => ({ ...prec, [cle]: total }));
+            }
+          } catch {
+            // Source morte ou derrière un défi : la carte reste sans pastille.
+          } finally {
+            comptesEnVol.current.delete(cle);
+          }
+        }
+      };
+      await Promise.all([worker(), worker()]);
+    };
+    void run();
+    return () => {
+      annule = true;
+    };
+  }, [cartesDecouverte, cartesUne, fenetreDecouverte]);
 
   function estDesactivee(nom: string): boolean {
     return sourcesOff.includes(nom);
@@ -3545,6 +3809,7 @@ export default function Home() {
     const useTags = opts?.tags ?? activeTags;
     const useQuery = opts?.query ?? mangaQuery;
     setSelected(s);
+    grilleSource.current = s.name;
     // **L'erreur et le bandeau de challenge ne survivent pas au changement
     // de source.** Mesuré le 2026-10-11 : en revenant sur une source qui
     // marche, l'écran affichait encore l'erreur de la précédente — « la
@@ -5136,10 +5401,16 @@ function nomSource(s: Source): string {
   }
 
   function backToSource() {
+    const source = selected;
     setOpenManga(null);
     setChapters([]);
     setChapterLimit(CHAPTER_PAGE);
     setChapterQuery('');
+    // La fiche s'ouvre aussi sans passer par la grille de sa source (accueil,
+    // Mes Lectures, découverte) : sans ce chargement, « retour à la source »
+    // affichait une page vide (signalé le 2026-12-19). Une grille déjà chargée
+    // pour cette source n'est pas redemandée.
+    if (source && grilleSource.current !== source.name) void loadSource(source);
   }
 
   function backToCatalog() {
@@ -5184,6 +5455,15 @@ function nomSource(s: Source): string {
     setSourcesAccueil(null);
     try {
       window.localStorage.removeItem(ACCUEIL_SOURCES_KEY);
+    } catch {}
+  }
+
+  /** « Tout désactiver » : une sélection vide, écrite comme telle. `null`
+   *  signifierait « toutes », d'où le tableau vide explicite. */
+  function desactiverToutesSourcesAccueil() {
+    setSourcesAccueil([]);
+    try {
+      window.localStorage.setItem(ACCUEIL_SOURCES_KEY, JSON.stringify([]));
     } catch {}
   }
 
@@ -5726,6 +6006,21 @@ function apresFermetureLecteur() {
     .catch(() => setProgression(null));
 }
 
+/** Quitte le lecteur et la fiche, puis rouvre la grille de la source du
+ *  webtoon lu (« Retour à la source » du dock, demandé le 2026-12-19).
+ *
+ *  La navigation est différée d'un tour : en plein écran, `closeReader`
+ *  programme lui-même la fermeture du lecteur (`setTimeout`) et
+ *  `apresFermetureLecteur` pourrait reposer l'onglet précédent. Mon tour étant
+ *  programmé après le sien, c'est la destination demandée qui reste. */
+function retourSource() {
+  closeReader();
+  // `backToSource` rouvre la grille si elle n'appartient pas déjà à la source
+  // de la fiche (cf. `grilleSource`) : plus de chargement en double ici.
+  backToSource();
+  window.setTimeout(() => goTab('catalog'), 0);
+}
+
 function changeZoom(next: number) {
   const value = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
   setZoom(value);
@@ -6169,6 +6464,8 @@ function onScrollBande() {
   const y = root.scrollTop;
   if (Math.abs(y - dernierScroll.current) < 40) return; // seuil : évite un rendu par pixel
   dernierScroll.current = y;
+  // Un vrai défilement range les outils : ils reviennent au clic.
+  setDockLecteur(false);
   if (!enAttente.current) {
     enAttente.current = true;
     requestAnimationFrame(() => {
@@ -6411,15 +6708,28 @@ useEffect(() => {
     ? pourcentRecu(majProgression.recu, majProgression.total)
     : null;
   if (tab === 'settings' && !reader) {
+    // Chips du panneau « Découverte de l'accueil » : filtrées par nom lisible
+    // puis plafonnées, comme le catalogue. Le plafond porte sur l'affichage,
+    // jamais sur la donnée (leçon du 2026-10-17 sur les genres tronqués à la
+    // source : un bouton qui change de libellé sans changer de contenu ment).
+    const filtreAccueil = filtreSourceAccueil.trim().toLowerCase();
+    const sourcesAccueilTriees =
+      filtreAccueil === ''
+        ? sources
+        : sources.filter((s) => (s.displayName ?? s.name).toLowerCase().includes(filtreAccueil));
+    const sourcesAccueilAffichees = sourcesAccueilTriees.slice(0, 200);
+    // Sommaire filtré par la recherche : le titre ET la ligne d'information
+    // comptent, parce que « themes » ne doit pas dépendre de la langue du titre.
+    const recherche = rechercheReglage.trim().toLowerCase();
+    const sectionsReglagesFiltrees =
+      recherche === ''
+        ? SECTIONS_PARAMETRES
+        : SECTIONS_PARAMETRES.filter((s) =>
+            `${t(s.cleTitre)} ${t(s.cleInfo)}`.toLowerCase().includes(recherche),
+          );
     return (
       <main>
         <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
-        {/* Mesuré le 2026-10-18 : le fil d'ariane « ← Catalogues » s'affichait
-            ici en dur, alors que Paramètres est un onglet racine de l'AppBar,
-            pas un sous-écran du catalogue. Retiré. */}
-        <header className="page-head">
-          <h1>{t('nav.parametres')}</h1>
-        </header>
 
         {/* Mesuré : un échec déclenché depuis cet écran (catégorie en double,
             par exemple) était totalement invisible, l'utilisateur cliquait et
@@ -6431,17 +6741,42 @@ useEffect(() => {
             d'information par rubrique et l'ordre vivent dans
             `lib/parametres-sections.ts`. */}
         <div className="settings-layout">
-          <aside className="settings-nav" aria-label={t('reglages.sidebar.titre')}>
-            <h2 className="settings-nav-titre">{t('reglages.sidebar.titre')}</h2>
-            {SECTIONS_PARAMETRES.map((s) => (
-              <a key={s.id} className="settings-lien" href={'#' + ancreSection(s.id)}>
-                <span className="settings-lien-titre">{t(s.cleTitre)}</span>
-                <span className="settings-lien-info">{t(s.cleInfo)}</span>
-              </a>
-            ))}
+          {/* Barre latérale de la maquette du 2026-12-19 : grand titre,
+              recherche, rubriques (une seule affichée à droite) et note de
+              pied. La note dit où vivent les réglages, pas qu'ils se
+              synchronisent entre appareils : ce serait faux ici. */}
+          <aside className="settings-nav">
+            <h1 className="settings-titre">{t('nav.parametres')}</h1>
+            <input
+              className="search settings-recherche"
+              type="search"
+              aria-label={t('reglages.sidebar.chercher')}
+              placeholder={t('reglages.sidebar.chercher')}
+              value={rechercheReglage}
+              onChange={(e) => setRechercheReglage(e.target.value)}
+            />
+            <nav className="settings-liens" aria-label={t('reglages.sidebar.titre')}>
+              {sectionsReglagesFiltrees.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  data-section={s.id}
+                  className="settings-lien"
+                  aria-current={sectionActive === s.id ? 'true' : undefined}
+                  onClick={() => setSectionActive(s.id)}
+                >
+                  <span className="settings-lien-titre">{t(s.cleTitre)}</span>
+                  <span className="settings-lien-info">{t(s.cleInfo)}</span>
+                </button>
+              ))}
+            </nav>
+            {sectionsReglagesFiltrees.length === 0 && (
+              <p className="muted settings-nav-vide">{t('reglages.sidebar.aucune')}</p>
+            )}
+            <p className="settings-nav-note">{t('reglages.sidebar.note')}</p>
           </aside>
           <div className="settings-panneaux">
-        <section className="panel" id={ancreSection('contenu')}>
+        <section className="panel" id={ancreSection('contenu')} hidden={sectionActive !== 'contenu'}>
           <h2>{t('reglages.contenu')}</h2>
           <label className="field">
             {t('reglages.contenu.affiche')}
@@ -6463,7 +6798,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.contenu.note')}</p>
         </section>
 
-        <section className="panel" id={ancreSection('categories')}>
+        <section className="panel" id={ancreSection('categories')} hidden={sectionActive !== 'categories'}>
           <h2>{t('reglages.categories')}</h2>
           <p className="muted">{t('reglages.categories.note')}</p>
 
@@ -6562,7 +6897,7 @@ useEffect(() => {
           </div>
         </section>
 
-        <section className="panel" id={ancreSection('apparence')}>
+        <section className="panel" id={ancreSection('apparence')} hidden={sectionActive !== 'apparence'}>
           <h2>{t('reglages.apparence')}</h2>
           <label className="field">
             {t('reglages.apparence')}
@@ -6578,7 +6913,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.apparence.note')}</p>
         </section>
 
-        <section className="panel" id={ancreSection('langue')}>
+        <section className="panel" id={ancreSection('langue')} hidden={sectionActive !== 'langue'}>
           <h2>{t('reglages.langue')}</h2>
           <label className="field">
             {t('reglages.langue')}
@@ -6594,7 +6929,7 @@ useEffect(() => {
           <p className="muted">{t('reglages.langue.note')}</p>
         </section>
 
-        <section className="panel" id={ancreSection('dossier')}>
+        <section className="panel" id={ancreSection('dossier')} hidden={sectionActive !== 'dossier'}>
           <h2>{t('telechargements.dossier')}</h2>
           {/* Le chemin est affiché ICI, dans le panneau qui le change : mesuré le
               2026-10-05, il n'était montré que dans un autre panneau (« Download »)
@@ -6622,7 +6957,7 @@ useEffect(() => {
             récupérer. La fusion est non destructive (`Store::restaurer` ne
             supprime jamais rien) et le panneau le dit : la première peur de
             quelqu'un qui restaure est d'écraser ses données actuelles. */}
-        <section className="panel" id={ancreSection('sauvegarde')}>
+        <section className="panel" id={ancreSection('sauvegarde')} hidden={sectionActive !== 'sauvegarde'}>
           <h2>{t('sauvegarde.titre')}</h2>
           <p className="muted">{t('sauvegarde.note')}</p>
           <div className="row-actions">
@@ -6636,7 +6971,7 @@ useEffect(() => {
           <p className="muted">{t('sauvegarde.fusion')}</p>
         </section>
 
-        <section className="panel" id={ancreSection('reseau')}>
+        <section className="panel" id={ancreSection('reseau')} hidden={sectionActive !== 'reseau'}>
           <h2>{t('reglages.reseau')}</h2>
           <label className="field">
             {t('reglages.reseau.delai')}
@@ -6669,7 +7004,7 @@ useEffect(() => {
          *  `dernier_pass` est affiché parce que « actif » ne prouve rien : une
          *  veille active qui n'a pas tourné depuis trois jours semble active.
          */}
-        <section className="panel" id={ancreSection('planificateur')}>
+        <section className="panel" id={ancreSection('planificateur')} hidden={sectionActive !== 'planificateur'}>
           <h2>{t('plan.titre')}</h2>
           {plan === null ? (
             <p className="muted">{t('plan.chargement')}</p>
@@ -6765,7 +7100,7 @@ useEffect(() => {
          *  envoie, donc le cœur n'a rien à appliquer. L'éteindre n'arrête pas la
          *  veille, seulement l'alerte.
          */}
-        <section className="panel" id={ancreSection('notifications')}>
+        <section className="panel" id={ancreSection('notifications')} hidden={sectionActive !== 'notifications'}>
           <h2>{t('notif.titre.panneau')}</h2>
           <label className="switch-row">
             <input
@@ -6791,7 +7126,7 @@ useEffect(() => {
          *  écran qui ment : sous Linux sans gestionnaire de bureau, ou quand
          *  une politique bloque le dossier d'auto-démarrage, l'appel échoue.
          */}
-        <section className="panel" id={ancreSection('demarrage')}>
+        <section className="panel" id={ancreSection('demarrage')} hidden={sectionActive !== 'demarrage'}>
           <h2>{t('demarrage.titre')}</h2>
           <label className="switch-row">
             <input
@@ -6823,7 +7158,7 @@ useEffect(() => {
          *  `downloading` et `queueCount` sont l'état existant, il n'y a pas de
          *  second compteur.
          */}
-        <section className="panel" id={ancreSection('maj')}>
+        <section className="panel" id={ancreSection('maj')} hidden={sectionActive !== 'maj'}>
           <h2>{t('maj.titre')}</h2>
           <label className="switch-row">
             <input
@@ -6919,7 +7254,7 @@ useEffect(() => {
          *  sans relire serait exactement le défaut que la purge compte pour
          *  éviter.
          */}
-        <section className="panel" id={ancreSection('journal')}>
+        <section className="panel" id={ancreSection('journal')} hidden={sectionActive !== 'journal'}>
           <h2>{t('journal.titre')}</h2>
           <p className="muted">{t('journal.mention')}</p>
           <div className="row-actions">
@@ -6941,7 +7276,7 @@ useEffect(() => {
           {journalOccupe === null && journalErreur && <p className="error">{journalErreur}</p>}
         </section>
 
-        <section className="panel" id={ancreSection('lecture')}>
+        <section className="panel" id={ancreSection('lecture')} hidden={sectionActive !== 'lecture'}>
           <h2>{t('reglages.telechargement')}</h2>
           <label className="field">
             {t('reglages.par.page')}
@@ -6978,7 +7313,7 @@ useEffect(() => {
          *  `CHALLENGE_REQUIRED` sont un problème de Cloudflare, pas 1 200
          *  pannes distinctes à pursue une par une.
          */}
-        <section className="panel" id={ancreSection('etat')}>
+        <section className="panel" id={ancreSection('etat')} hidden={sectionActive !== 'etat'}>
           <h2>{t('etat.titre')}</h2>
           <p className="muted">{t('etat.mention')}</p>
           {(() => {
@@ -7052,7 +7387,7 @@ useEffect(() => {
           })()}
         </section>
 
-        <section className="panel" id={ancreSection('catalogues')}>
+        <section className="panel" id={ancreSection('catalogues')} hidden={sectionActive !== 'catalogues'}>
           <h2>{t('reglages.catalogues')}</h2>
           <div className="setting-bar">
             <button
@@ -7100,7 +7435,7 @@ useEffect(() => {
         {/* S2.1 — sources personnalisées. La confirmation de suppression est
             en deux temps dans la ligne : la capability ne vaut que
             `dialog:allow-open`, un dialogue natif exigerait de l'élargir. */}
-        <section className="panel" id={ancreSection('sources-perso')}>
+        <section className="panel" id={ancreSection('sources-perso')} hidden={sectionActive !== 'sources-perso'}>
           <h2>{t('sources.perso.titre')}</h2>
           <p className="muted">{t('sources.perso.note')}</p>
           <div className="setting-bar">
@@ -7174,10 +7509,21 @@ useEffect(() => {
             sources, même convention que la liste blanche du catalogue
             (`enabled`). Le plafond d'affichage et la note de troncature
             reprennent ceux du panneau Catalogues. */}
-        <section className="panel" id={ancreSection('accueil')}>
+        <section className="panel" id={ancreSection('accueil')} hidden={sectionActive !== 'accueil'}>
           <h2>{t('accueil.reglages.titre')}</h2>
           <p className="muted">{t('accueil.reglages.note')}</p>
+          {/* Deux actions explicites en plus des chips : tout couper (la
+              découverte reste alors vide, avec son message) et tout remettre
+              (`null`, la clé est retirée). Une sélection vide est une valeur
+              voulue, pas une absence : `lireSourcesAccueil("[]")` rend `[]`. */}
           <div className="setting-bar">
+            <button
+              className="btn"
+              onClick={desactiverToutesSourcesAccueil}
+              disabled={sourcesAccueil !== null && sourcesAccueil.length === 0}
+            >
+              {t('accueil.reglages.desactiver')}
+            </button>
             <button
               className="btn"
               onClick={reinitialiserSourcesAccueil}
@@ -7195,8 +7541,16 @@ useEffect(() => {
               })}
             </span>
           </div>
+          <input
+            className="search"
+            type="search"
+            aria-label={t('accueil.reglages.filtrer')}
+            placeholder={t('accueil.reglages.filtrer')}
+            value={filtreSourceAccueil}
+            onChange={(e) => setFiltreSourceAccueil(e.target.value)}
+          />
           <div className="chip-wrap">
-            {sources.slice(0, 200).map((s) => {
+            {sourcesAccueilAffichees.map((s) => {
               // Tant que l'utilisateur n'a rien touché (`null`), tout est actif :
               // on ne peint la chip qu'à partir d'une sélection explicite.
               const on = sourcesAccueil === null || sourcesAccueil.includes(s.name);
@@ -7212,8 +7566,11 @@ useEffect(() => {
               );
             })}
           </div>
-          {sources.length > 200 && (
-            <p className="muted">{t('catalogue.tronque', { n: sources.length })}</p>
+          {sourcesAccueilTriees.length === 0 && (
+            <p className="muted">{t('accueil.reglages.aucune')}</p>
+          )}
+          {sourcesAccueilTriees.length > 200 && (
+            <p className="muted">{t('catalogue.tronque', { n: sourcesAccueilTriees.length })}</p>
           )}
         </section>
           </div>
@@ -7256,6 +7613,20 @@ useEffect(() => {
             />
             <span>{t('accueil.incognito')}</span>
           </label>
+          {/* Vider l'historique vivait sur l'accueil avant qu'il ne garde que
+              la découverte : il suit les lectures ici, où elles s'affichent. */}
+          {recent.length > 0 && (
+            <button
+              className="btn btn-ghost"
+              onClick={() => {
+                void invoke('clear_history')
+                  .then(() => refreshShelf())
+                  .catch((e) => setError(t('erreur.purge', { raison: String(e) })));
+              }}
+            >
+              {t('accueil.vider.historique')}
+            </button>
+          )}
         </div>
 
         {shelfCharge ? (
@@ -7843,12 +8214,18 @@ if (reader) {
     // Signet présent sur la page affichée : l'état du bouton du lecteur.
     const marque = pageMarquee();
     return (
-      <main className="reader pleine-largeur">
+      <main
+        className="reader pleine-largeur"
+        // Un clic n'importe où dans la zone de lecture ramène le dock rangé
+        // par le défilement (demandé le 2026-12-19).
+        onClick={() => setDockLecteur(true)}
+      >
         {/* `renderSuperpositions()` n'est rendu qu'après l'AppBar, pas ici — le
             chargeur de chapitre, lui, est aussi utile dans le lecteur (changement
             de chapitre via le sélecteur). */}
         {renderChargement()}
         <LecteurBarre
+          dockVisible={dockLecteur}
           titre={reader.mangaTitre || openManga?.title}
           horsLigne={reader.horsLigne ?? false}
           chapter={chapter}
@@ -7865,6 +8242,7 @@ if (reader) {
           readerLoading={readerLoading}
           setPageJump={setPageJump}
           closeReader={closeReader}
+          retourSource={retourSource}
           basculerSignet={basculerSignet}
           scrollToPage={scrollToPage}
           basculerPleinEcran={basculerPleinEcran}
@@ -8050,8 +8428,18 @@ if (reader) {
             fiche sans contenu ne rend plus un encart quasi vide. */}
         {(summary || rows.length > 0) && (
           <section className="sheet">
-            {fiche.coverToken && (
-              <Vignette jeton={fiche.coverToken} titre={fiche.title} classe="sheet-cover" />
+            {/* Le jeton de la carte d'origine sert de repli : mesuré le
+                2026-12-19 (LELMANGA, ouverte depuis la découverte), `details`
+                ne renvoie pas toujours de couverture, donc la fiche n'en
+                affichait aucune alors que la carte juste cliquée en avait une.
+                `info` prime quand il la fournit ; sinon on garde celle qu'on
+                avait déjà sous les yeux. */}
+            {(fiche.coverToken ?? openManga.coverToken) && (
+              <Vignette
+                jeton={fiche.coverToken ?? openManga.coverToken}
+                titre={fiche.title}
+                classe="sheet-cover"
+              />
             )}
             <div className="sheet-body">
               {summary && <p className="sheet-desc">{summary}</p>}
@@ -8751,9 +9139,30 @@ if (reader) {
                   <span className="une-couverture">
                     <Vignette jeton={uneCourante.coverToken} titre={uneCourante.title} />
                   </span>
-                  <div className="une-info">
+                  {/* La clé remonte le bloc quand la sélection change : c'est ce
+                      qui rejoue l'animation d'apparition, sinon React le garde
+                      en place et seul le texte change. */}
+                  <div className="une-info" key={uneCle ?? 'une'}>
                     <h3 className="une-titre">{uneCourante.title}</h3>
                     <span className="une-src muted">{nomAfficheSource(uneCourante.source)}</span>
+                    {/* Statut, auteur, genres, note : les mêmes lignes que la
+                        fiche (`infoRows`), sans la source déjà écrite
+                        au-dessus. */}
+                    {uneDetails && (
+                      <div className="une-meta">
+                        {infoRows(uneDetails, t)
+                          .filter((r) => r.label !== t('fiche.source'))
+                          .slice(0, 4)
+                          .map((r) => (
+                            <span className="une-meta-ligne" key={r.label}>
+                              <b>{r.label}</b> {r.value}
+                            </span>
+                          ))}
+                      </div>
+                    )}
+                    {plainText(uneDetails?.description).length > 0 && (
+                      <p className="une-desc">{plainText(uneDetails?.description)}</p>
+                    )}
                   </div>
                   {/* La carte entière ouvre la fiche : le bouton est un frère du
                       contenu, en surimpression (cf. `.dl-open`) — un bouton dans
@@ -8764,6 +9173,14 @@ if (reader) {
                     title={t('accueil.une.ouvrir', { titre: uneCourante.title })}
                     onClick={() => void loadChapters(uneCourante)}
                   />
+                  {/* Nombre de chapitres, même pastille que les cartes du
+                      catalogue : un nombre nu sur la couverture, dans les deux
+                      langues (pas de pluriel à accorder). */}
+                  {comptesDecouverte[`${uneCourante.source}|${uneCourante.url}`] !== undefined && (
+                    <span className="card-count">
+                      {comptesDecouverte[`${uneCourante.source}|${uneCourante.url}`]}
+                    </span>
+                  )}
                 </article>
               )}
               <div className="une-selector" role="group" aria-label={t('accueil.une.choisir')}>
@@ -8793,6 +9210,11 @@ if (reader) {
                   <div
                     key={mangaKey(m)}
                     className={`manga dec-${taillesGrille[i]}`}
+                    // Clé stable pour la fenêtre visible, jamais l'index.
+                    data-manga-key={mangaKey(m)}
+                    // Entrée en cascade : bornée aux premières cartes, sinon les
+                    // dernières attendraient plusieurs secondes.
+                    style={{ animationDelay: `${Math.min(i, 12) * DELAI_CASCADE_MS}ms` }}
                     onClick={fermerInfobulle}
                     onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
                     onMouseLeave={fermerInfobulle}
@@ -8819,9 +9241,25 @@ if (reader) {
                       <span className="label">{m.title}</span>
                       <span className="recent-line fav-src">{nomAfficheSource(m.source)}</span>
                     </button>
+                    {comptesDecouverte[`${m.source}|${m.url}`] !== undefined && (
+                      <span className="card-count">
+                        {comptesDecouverte[`${m.source}|${m.url}`]}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
+              {/* « Charger plus » : une passe de plus s'ajoute à la grille.
+                  Désactivé pendant la passe, pour ne pas empiler deux tirages. */}
+              <button
+                className="btn btn-ghost dec-plus"
+                disabled={decouvertePlusEnCours}
+                onClick={() => void chargerPlusDecouverte()}
+              >
+                {decouvertePlusEnCours
+                  ? t('accueil.decouverte.chargement')
+                  : t('accueil.decouverte.plus')}
+              </button>
             </section>
           </>
         )}

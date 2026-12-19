@@ -5786,3 +5786,77 @@ il se dit « jamais exécuté » tant que ce n'est pas fait.
 - `cargo fmt --check` et `cargo test --locked --offline --lib` : réussis, 287/287.
 - Portes statiques réussies : i18n, hooks, chemins, chemins de toast, libellés de fiche, styles, pages indisponibles, tuile personnalisée, état lecteur, arrondi bande, types IPC et moteur JS.
 - `check-francais-dur.mjs` indisponible : paquet local `typescript` absent. Typecheck/lint/E2E runtime non exécutés faute des dépendances/outils et de l'application active.
+
+## 2026-12-18 — Refonte du thème : « Mangas Kaï » de mangaskai.com
+
+### Mini-plan
+
+1. Remplacer les tokens des deux thèmes (sombre et clair papier) par la palette, les rayons, les ombres et les polices relevés sur mangaskai.com.
+2. Embarquer les polices auto-hébergées (Fredoka, Open Sans, Source Serif 4) avec leurs licences OFL.
+3. Restyler les composants clés (barre de titre, onglets, puces, champs, boutons, cartes, tuiles, fiche, chapitres, panneaux, toasts) et ajouter l'arrivée en cascade des grilles.
+4. Vérifier par les portes du front, par l'export statique et par des captures des états accueil, catalogue, fiche, en sombre et en clair.
+
+### Résultats
+
+- `apps/desktop/app/globals.css` : thème sombre `#08080a / #101116 / #15171e`, or `#ffc23d` (encre `#10131a`), bleu `#3f7fe8`, rose `#e8415f`, menthe `#7fe6cf`, rayons 12/16/20/999 px, liseré interne + ombre dure de 2 px, ressort `cubic-bezier(0.3, 1.5, 0.5, 1)`, thème clair papier `#f4efe6` avec or brun `#8a5a10`.
+- `apps/desktop/public/fonts/` : six `.woff2` (latin + latin-ext) et trois `OFL-*.txt` (SIL OFL 1.1).
+- Captures de contrôle : `.mesures/apercu-mangaskai/01` à `09` (accueil, catalogue langues/sources/séries, fiche ; sombre et clair). Rendues sur l'export statique avec un `invoke` simulé (aucune instance Tauri ni moteur lancés), 0 erreur console, 0 px de débordement horizontal.
+- Portes du front (dossier `apps/desktop`) : `typecheck`, `lint` (0 erreur, 5 avertissements), `i18n:check` (468 clés), `hooks:check`, `chemins:check`, `pages:check`, `perso:check`, `ipc:check`, `moteur:check`, `styles:check` (193 classes, 80 variables), `test` (212 réussis, 0 échec) et `build` : vertes.
+- Non exécuté : E2E sur l'application Tauri réelle (aucun binaire compilé présent dans `src-tauri/target`), donc les écrans lecteur, téléchargements, réglages et les dialogues n'ont pas été capturés en conditions réelles.
+
+## 2026-12-18 - Infobulle de survol des cartes webtoon
+
+### Mini-plan
+
+1. Ajouter des fonctions pures de placement, de besoin de détails et de fusion dans `apps/desktop/lib/survol-carte.ts`, couvertes par `node:test`.
+2. Porter une infobulle `role="tooltip"` dans la couche de superpositions : en-tête (couverture, titre, source, badge ADULTE), lignes d'infos et résumé, placement autour de la carte et bornage dans la fenêtre.
+3. Ouvrir l'infobulle après 280 ms de survol ou de focus sur les cartes du catalogue, des favoris de l'accueil et de la recherche ; compléter par la commande `details` seulement si le résumé ou les genres manquent, avec cache mémoire et fusion sans écraser une valeur connue.
+4. Fermer au départ du pointeur, au clic, au défilement et avec Échap ; vérifier sur l'export statique en sombre et en clair.
+
+### Résultats
+
+- `apps/desktop/lib/survol-carte.ts` + `survol-carte.test.ts` : placement droite/gauche/dessous/dessus, bornage dans la fenêtre y compris en fenêtre étroite, détection du besoin de `details` (balises seules comptées vides), fusion préservant les valeurs connues face à un vide ou `UNKNOWN`.
+- `apps/desktop/app/page.tsx` : `InfobulleSurvol` de niveau module (une seule `<img>` de couverture par `Vignette`, badge ADULTE, lignes `infoRows` sans doublon de source, résumé échappé par React) ; survol/focus/clic câblés sur les trois grilles ; `details` mis en cache par clé `source|url` et clés tentées pour ne pas relancer un échec en boucle ; infobulle fermée par Échap, défilement ou changement d'onglet.
+- `apps/desktop/app/i18n.ts` : ajout de `survol.resume` (FR « Résumé », EN « Summary »).
+- `apps/desktop/app/globals.css` : styles `.survol-*` sur les tokens existants (`--surface`, `--line`, `--card-halo`, `--shadow`, rayons, échelle typographique), `position: fixed`, `pointer-events: none`, z-index 80 (sous toast et bandeau, au-dessus de la barre et du retour en haut), animation neutralisée en `prefers-reduced-motion`.
+- Harness `.mesures/apercu-theme-mangaskai.mjs` étendu : étape `details` mockée en `ONGOING`, survol de l'accueil et du catalogue, bascule droite → gauche sur la carte du bord, focus + Échap, captures `01b`, `10`, `10b`, `11`.
+- Preuves d'exécution (export statique servi par le harness, `invoke` simulé) : `survol-accueil` et `survol-catalogue` à droite (boîte 320×383 dans 1280×800), `survol-catalogue-bord` à gauche (boîte 727,397 → 1047,780), `pointer-events=none`, ligne Auteur « Aoi Tanaka » et genres fusionnés, résumé 185 px, `0` erreur console/page, `0 px` de débordement horizontal ; `survol-clavier` focus ouvre et Échap ferme.
+- Portes du front (`apps/desktop`) : `typecheck` 0 ; `lint` 0 erreur / 5 avertissements (compte de référence) ; `i18n:check` 469 clés FR/EN ; `hooks:check`, `styles:check` (204 classes, 80 variables), `pages:check`, `chemins:check`, `perso:check`, `ipc:check`, `moteur:check`, `francais:check`, `libelles:check` = 0 ; `test` 227/227 ; `build` vert après relance du message `SecurityFatalError` Next.js 16.4.2 (recommandation d'upgrade à relayer).
+- Limite : le survol n'a pas été rejoué dans la webview Tauri réelle (seulement sur l'export statique avec réponses simulées) ; aucune instance n'est laissée en cours. Aucun commit créé.
+
+## 2026-12-19 - Refonte accueil (À la une, découverte), Mes Lectures, sommaire des Paramètres
+
+### Mini-plan
+
+1. Ajouter l'onglet `lectures` (« Mes Lectures ») et un écran dédié qui reprend l'historique et les signets de l'accueil (reprise, oubli, ouverture de fiche, suppression de signet), avec un état vide qui n'apparaît qu'après lecture de la base.
+2. Poser sur l'accueil la section « À la une » (une grande carte choisie par clic sur une petite) puis une grille « Découverte » bornée aux gabarits variés, alimentée par un tirage aléatoire parmi des sources configurables (`latest` par source, échecs ignorés, garde de génération).
+3. Transformer Paramètres en deux colonnes : sommaire latéral généré de `SECTIONS_PARAMETRES` (ancre + ligne d'information) et panneaux porteurs d'`id`, plus le panneau « Découverte de l'accueil » (chips de sources, compteur, réinitialisation).
+4. Écrire le CSS sur les tokens existants, puis vérifier par les portes du front et par un harnais d'aperçu qui mesure la géométrie (trois gabarits, ancres, clic de sélection, thème clair) au lieu de la supposer.
+
+### Résultats
+
+- `apps/desktop/lib/accueil-decouverte.ts` (+ test) : lecture tolérante de `tatami.accueil.sources`, mélange Fisher-Yates sans mutation, sources effectives (sélection ∩ sources connues, bornée), assemblage sans doublons, sélection « À la une », motif de tailles répété. `lib/parametres-sections.ts` (+ test) : les 17 rubriques des Paramètres (id, clé de titre, clé d'information), `ancreSection`, `sectionParId`.
+- `apps/desktop/app/page.tsx` : `TABS` gagne `lectures` ; vue « Mes Lectures » (bandeau incognito, historique `.dl-card` avec reprise/oubli/fiche, signets, état vide avec « Explorer les catalogues ») ; accueil avec « À la une » (grande carte + 5 miniatures sélectrices, aria-pressed) et « Découverte » (24 cartes max, `dec-standard/haute/large`) ; `chargerDecouverte` passe par la porte de politesse partagée `attendreTourAutomatique` et ignore les sources en échec (`Promise.allSettled`) ; Paramètres en `.settings-layout` (aside + panneaux), 16 ancres posées et panneau `accueil` ajouté en dernier ; la sélection de l'accueil se lit au montage (jamais en initialisateur de `useState`, pour ne pas casser l'hydratation).
+- `apps/desktop/app/globals.css` : `.settings-*`, `.une-*`, `.une-mini`, `.dec-grid`, `.dec-haute`, `.dec-large` sur les tokens existants ; `scroll-margin-top` pour que l'ancre ne naisse pas sous la barre de titre ; repli une colonne des Paramètres sous 900 px.
+- Corrigé un test qui modélisait mal Fisher-Yates : `sourcesDeLAcueil(null, sources, 2, () => 0.99)` rend `['A','B']` (j = i+1 à chaque tirage), pas `['D','C']`. Le cas nominal mesuré (`() => 0` → `['B','C']`) est désormais asserté avec son explication, et le tirage est vérifié inclus dans les sources connues.
+- Harness `.mesures/apercu-refonte-accueil.mjs` (export statique servi, `invoke` simulé, aucune instance Tauri) : 17 liens de sommaire, **toutes** les ancres existent, panneau accueil unique avec 6 chips ; clic sur la 2e miniature change bien le titre de la grande carte ; grille mesurée `19 cartes {standard:11, haute:4, large:4}`, hauteur standard 282 px < haute 334 px, large = 2 colonnes ; infobulle de survol fonctionnelle sur la découverte ; Mes Lectures = 4 cartes + 2 signets, 0 état vide ; compte du panneau accueil « 6 sur 6 » → clic « 5 sur 6 » → « Tout réactiver » ramène « 6 sur 6 » et désactive le bouton ; `0` erreur console, `0 px` de débordement sur chaque capture (sombre et clair). À 480 px : 0 px de débordement. À 360 px : la carte large tient dans sa grille (300/300), le débordement de 10 px vient de `.dl-grid` (« Continuer la lecture »), préexistant et hors périmètre.
+- Portes du front (`apps/desktop`) : `typecheck`, `lint` (0 erreur, 5 avertissements = compte de référence), `i18n:check` (505 clés), `hooks:check`, `chemins:check`, `pages:check`, `perso:check`, `ipc:check`, `moteur:check`, `styles:check`, `francais:check`, `libelles:check`, `lecteur:check`, `arrondi:check` = 0 ; `test` 242/242 ; `build` vert (Next.js 16.4.2 émet un avis de vulnérabilité connue et recommande `next upgrade --agent=security` : à décider avec l'humain).
+- Limite : aperçu sur l'export statique avec réponses simulées, pas dans la webview Tauri réelle (pas d'E2E lancés) ; position retenue pour la découverte = en tête de l'accueil (avant « Continuer »), à déplacer si l'humain préfère l'inverse. Aucun commit créé.
+
+## 2026-12-19 - Mise à jour de sécurité Next.js 16.4.2 → 16.5.3
+
+### Mini-plan
+
+1. Répondre à l'avis de sécurité émis par `next build` (Next.js 16.4.2 vulnérable) par la procédure `next upgrade --agent=security`, dans un worktree séparé pour ne pas toucher au travail non commité.
+2. Vérifier les doublons (branches, PR ouvertes), installer la version cible exacte, confirmer `next --version`.
+3. Vérifier dans le worktree (typecheck, lint), porter la mise à jour dans le dossier principal par une édition ciblée, puis revalider toutes les portes contre le code non commité.
+4. Rapporter le résultat à la procédure de Next, puis consigner ici.
+
+### Résultats
+
+- Doublons : aucune PR ouverte (`gh pr list` → `[]`), une seule branche (`master`), `next.config.mjs` porte déjà `experimental.agentUpgrade: 'security'` depuis l'upgrade du 2026-10-23.
+- Worktree `.local/share/opencode/worktree/1a295e/maj-securite-next` (créé de `HEAD`, dépendances installées en 30 s) : `pnpm add next@16.5.3`, `Next.js v16.5.3`, `typecheck` 0, `lint` 0 erreur / 5 avertissements (référence). Le worktree n'a pas pu être supprimé sans `--force` (non confirmé par l'humain) : il reste sur disque, propre, et peut partir par `git worktree remove --force`.
+- Dossier principal : `apps/desktop/package.json` passe `"next": "16.4.2"` → `"16.5.3"` (1 ligne ; le `pnpm add` du worktree reformatait tout le fichier, donc la version a été posée par édition ciblée), `pnpm-lock.yaml` mis à jour par `pnpm install` (10,3 s), `next --version` → `Next.js v16.5.3`.
+- Vérification sur le dossier principal, avec le code non commité de la refonte : `typecheck` 0, `lint` 0 erreur / 5 avertissements, `test` 242/242, `build` vert — et **l'avis de sécurité a disparu** de la sortie de build (plus aucune ligne `security|vulnerab|upgrade`).
+- Rapport envoyé : `pnpm --loglevel=error dlx next@16.6.0-canary.26 internal report-agent-upgrade 7ad4cafd-… success` → code 0.
+- `next-env.d.ts` modifié par le build, restauré. Aucun commit créé (règle du dépôt : rien sans demande).

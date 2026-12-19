@@ -1663,9 +1663,6 @@ export default function Home() {
   // chaque ouverture de l'écran des réglages.
   const [demarrage, setDemarrage] = useState<EtatDemarrage>('inconnu');
   const [baseEnMemoire, setBaseEnMemoire] = useState(false);
-  // Ce qui n'a pas encore été regardé. Une valeur dérivée, pas un second état :
-  // deux compteurs qui peuvent divergir sont deux bugs en attente.
-  const majNonVus = maj.filter((m) => !m.vue).length;
   // Bibliothèque personnelle : favoris, historique, reprise (table SQLite).
   const [favorites, setFavorites] = useState<Favorite[]>([]);
   const [recent, setRecent] = useState<HistoryItem[]>([]);
@@ -1765,7 +1762,6 @@ export default function Home() {
   // Tâche 1.5 : catégories de favoris. Une seule par favori (choix humain,
   // parité Kotatsu-Redo) ; `null` = sans catégorie.
   const [categories, setCategories] = useState<Category[]>([]);
-  const [filtreCategorie, setFiltreCategorie] = useState<number | 'all' | 'aucune'>('all');
   const [nouvelleCategorie, setNouvelleCategorie] = useState('');
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagsTotal, setTagsTotal] = useState(0);
@@ -1794,6 +1790,9 @@ export default function Home() {
   // sélection de sources ne doit pas écraser l'écran (même garde que le
   // catalogue, `catalogueGen`).
   const decouverteGen = useRef(0);
+  // Sélection de la dernière passe terminée : distingue « même intention,
+  // tirage raté » (on garde les cartes) d'un changement voulu (on remplace).
+  const selectionRef = useRef<string | null>(null);
   // Les grandes cartes « À la une » sont les premières du tirage ; la suite
   // alimente la grille. Tous ces dérivés sont des **calculs du rendu** — aucun
   // état intermédiaire à recopier (leçon du `setState` dans un effet, §14).
@@ -2972,13 +2971,6 @@ export default function Home() {
     return favorites.find((f) => f.source === m.source && f.manga_url === m.url);
   }
 
-  /** Favoris après application du filtre de catégorie. */
-  const favorisVisibles = useMemo(() => {
-    if (filtreCategorie === 'all') return favorites;
-    if (filtreCategorie === 'aucune') return favorites.filter((f) => f.category_id == null);
-    return favorites.filter((f) => f.category_id === filtreCategorie);
-  }, [favorites, filtreCategorie]);
-
   // Charge la bibliothèque au démarrage. Indispensable : `tab` vaut « home »
   // dès le premier rendu SANS passer par `goTab`, donc rien ne déclencherait
   // le rechargement sinon (mesuré : l'accueil affichait « 0 favori » après un
@@ -3017,38 +3009,58 @@ export default function Home() {
    *  comme la marche des derniers chapitres. */
   const chargerDecouverte = useCallback(async () => {
     const generation = ++decouverteGen.current;
-    const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sources, ACCUEIL_SOURCES_MAX);
-    if (sourcesCiblees.length === 0) {
-      setCartesDecouverte([]);
-      setDecouverteCharge(false);
-      return;
-    }
     setDecouverteCharge(true);
-    const listes = await Promise.allSettled(
-      sourcesCiblees.map(async (nom) => {
-        await attendreTourAutomatique(nom);
-        const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', {
-          source: nom,
-          offset: 0,
-          // Chaque source peut fournir de quoi remplir la grille entière :
-          // la borne porte sur l'assemblage, pas sur la collecte.
-          limit: ACCUEIL_CARTES_MAX,
-          query: '',
-          tags: [],
-          contentRating: rating === 'ALL' ? '' : rating,
-          timeoutSecs: listTimeout,
-        });
-        return r.list ?? [];
-      }),
-    );
-    // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
-    // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
+    // Une passe est « la même intention » que la précédente tant que la
+    // sélection configurée n'a pas changé : c'est cette comparaison qui
+    // autorise à garder les cartes d'une passe ratée (deux tirages au hasard
+    // diffèrent forcément, la sélection non). Un changement de sélection,
+    // lui, remet l'écran à zéro exprès.
+    const cleSelection = JSON.stringify(sourcesAccueil);
+    const selectionChangee = selectionRef.current !== cleSelection;
+    selectionRef.current = cleSelection;
+    let assemblees: Manga[] = [];
+    // Deux tirages au plus : le premier peut tomber sur des sources mortes
+    // (mesuré le 2026-12-19 : 9 échecs sur 12 requêtes), et un accueil vide
+    // n'a aucune valeur. Le second tirage n'a lieu que si le premier n'a rien
+    // rendu, donc le cas nominal reste une seule passe de 6 requêtes.
+    for (let essai = 0; essai < 2 && assemblees.length === 0; essai++) {
+      const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sources, ACCUEIL_SOURCES_MAX);
+      if (sourcesCiblees.length === 0) break;
+      const listes = await Promise.allSettled(
+        sourcesCiblees.map(async (nom) => {
+          await attendreTourAutomatique(nom);
+          const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', {
+            source: nom,
+            offset: 0,
+            // Chaque source peut fournir de quoi remplir la grille entière :
+            // la borne porte sur l'assemblage, pas sur la collecte.
+            limit: ACCUEIL_CARTES_MAX,
+            query: '',
+            tags: [],
+            contentRating: rating === 'ALL' ? '' : rating,
+            timeoutSecs: listTimeout,
+          });
+          return r.list ?? [];
+        }),
+      );
+      // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
+      // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
+      if (generation !== decouverteGen.current) return;
+      const listesRecues = listes
+        .filter((r): r is PromiseFulfilledResult<Manga[]> => r.status === 'fulfilled')
+        .map((r) => r.value);
+      assemblees = assemblerDecouverte(listesRecues, (m) => `${m.source}|${m.url}`);
+    }
     if (generation !== decouverteGen.current) return;
-    const listesRecues = listes
-      .filter((r): r is PromiseFulfilledResult<Manga[]> => r.status === 'fulfilled')
-      .map((r) => r.value);
-    setCartesDecouverte(
-      assemblerDecouverte(listesRecues, (m) => `${m.source}|${m.url}`),
+    // **Une passe ratée n'efface pas une bonne passe.** Mesuré le 2026-12-19
+    // sur l'application réelle : la seconde passe (déclenchée à l'arrivée des
+    // 1 388 sources) retirait 6 sources au hasard, dont assez de mortes pour
+    // rendre une liste vide — et l'accueil, rempli juste avant, redevenait
+    // vide : « l'accueil n'a pas changé ». Une liste vide ne remplace donc
+    // jamais une liste non vide pour la même sélection ; un changement de
+    // sélection, lui, remet l'écran à zéro exprès.
+    setCartesDecouverte((precedentes) =>
+      selectionChangee || assemblees.length > 0 ? assemblees : precedentes,
     );
     setDecouverteCharge(false);
   }, [sourcesAccueil, sources, rating, listTimeout]);
@@ -8682,21 +8694,6 @@ if (reader) {
         <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
         <header className="page-head">
           <h1>{t('nav.accueil')}</h1>
-          <span className="sub">
-            {/* Deux clés, pas un `{s}` : le français accorde le participe passé
-                (« 1 lu », « 10 lus ») là où l'anglais n'accorde rien. Mesuré le
-                2026-10-06 : `{s}` n'était jamais fourni, donc l'écran affichait
-                littéralement « 10 lu{s} récemment ». Même famille que « n
-                source(s) » — une clé unique ne peut pas servir les deux
-                langues (leçon AGENTS.md §14). */}
-            {recent.length <= 1
-              ? t('accueil.lu.recemment1', { n: recent.length })
-              : t('accueil.lu.recemment', { n: recent.length })}
-            {' · '}
-            {favorites.length <= 1
-              ? t('accueil.favori1', { n: favorites.length })
-              : t('accueil.favori', { n: favorites.length })}
-          </span>
         </header>
 
         {error && <p className="error">{error}</p>}
@@ -8710,10 +8707,18 @@ if (reader) {
          *  Le survol réutilise l'infobulle commune (`entrerSurvol`), comme les
          *  favoris — une carte de découverte n'a ni résumé ni genres, donc le
          *  `details` de complétion part au premier survol. */}
-        {decouverteCharge && cartesDecouverte.length === 0 ? (
-          <p className="muted">{t('accueil.decouverte.chargement')}</p>
-        ) : cartesDecouverte.length === 0 ? (
-          <p className="muted">{t('accueil.decouverte.vide')}</p>
+        {cartesDecouverte.length === 0 ? (
+          // Le bandeau reste visible même à vide : sans lui, un tirage qui ne
+          // rend rien (toutes les sources tirées mortes) se lisait comme
+          // « l'accueil n'a pas changé » — mesuré le 2026-12-19.
+          <>
+            <div className="band">{t('accueil.decouverte.titre')}</div>
+            <p className="muted">
+              {decouverteCharge
+                ? t('accueil.decouverte.chargement')
+                : t('accueil.decouverte.vide')}
+            </p>
+          </>
         ) : (
           <>
             <section className="une" aria-label={t('accueil.une.titre')}>
@@ -8721,6 +8726,10 @@ if (reader) {
                 {t('accueil.une.titre')}
                 <span className="muted">{t('accueil.une.choisir')}</span>
               </div>
+              {/* Grande carte et sélecteur côte à côte : la carte prend la
+                  place restante, les miniatures forment une colonne de deux
+                  à sa droite (sous elle en fenêtre étroite). */}
+              <div className="une-corps">
               {uneCourante && (
                 <article
                   className="une-carte"
@@ -8771,6 +8780,7 @@ if (reader) {
                   </button>
                 ))}
               </div>
+              </div>
             </section>
 
             <section aria-label={t('accueil.decouverte.titre')}>
@@ -8816,393 +8826,6 @@ if (reader) {
           </>
         )}
 
-        {/* Tâche 3.2 — le flux « mises à jour », en tête de l'accueil.
-         *
-         *  Il est **avant** « Continuer » et non après : c'est la seule
-         *  information de la page qui change tout seule, donc celle qu'on vient
-         *  chercher. Le reste est ce qu'on a laissé ouvert.
-         *
-         *  Le compteur du bandeau est la somme des `total`, **jamais**
-         *  `chapitres.length` : le moteur plafonne la liste, donc la longueur
-         *  annoncerait un nombre faux dès qu'une série dépasse le plafond.
-         */}
-        {maj.length > 0 && (
-          <section className="maj">
-            <div className="band">
-              {majNonVus > 0
-                ? majNonVus === 1
-                  ? t('maj.bandeau1')
-                  : t('maj.bandeau', { n: majNonVus })
-                : t('maj.bandeau.vu', { n: maj.length })}
-              <span className="muted">
-                {maj.length > majNonVus
-                  ? maj.length - majNonVus === 1
-                    ? t('maj.dont.non.vus1')
-                    : t('maj.dont.non.vus', { n: maj.length - majNonVus })
-                  : ''}
-              </span>
-              <button
-                className="btn btn-ghost maj-tout-vu"
-                onClick={() => {
-                  setMaj((prec) => {
-                    const suivant = prec.map((m) => ({ ...m, vue: true }));
-                    saveMaj(suivant);
-                    return suivant;
-                  });
-                }}
-                disabled={majNonVus === 0}
-              >
-                {t('maj.tout.vu')}
-              </button>
-            </div>
-            {maj.map((m) => (
-              <article className={`maj-item${m.vue ? ' vue' : ''}`} key={m.source + '|' + m.manga_url}>
-                <button
-                  className="maj-ouvrir"
-                  onClick={() => {
-                    setMaj((prec) => {
-                      const suivant = prec.map((x) =>
-                        x.source === m.source && x.manga_url === m.manga_url ? { ...x, vue: true } : x,
-                      );
-                      saveMaj(suivant);
-                      return suivant;
-                    });
-                    const cible = favorites.find((f) => f.source === m.source && f.manga_url === m.manga_url);
-                    if (cible) void ouvrirFavori(cible);
-                  }}
-                >
-                  <span className="maj-titre">{m.titre}</span>
-                  <span className="muted">
-                    {m.source} ·{' '}
-                    {m.total === 1 ? t('maj.nouveau1') : t('maj.nouveaux', { n: m.total })}
-                  </span>
-                </button>
-                {m.chapitres.length > 0 && (
-                  <details className="maj-detail" onToggle={(e) => {
-                    if ((e.target as HTMLDetailsElement).open) {
-                      setMaj((prec) => {
-                        const suivant = prec.map((x) =>
-                          x.source === m.source && x.manga_url === m.manga_url ? { ...x, vue: true } : x,
-                        );
-                        saveMaj(suivant);
-                        return suivant;
-                      });
-                    }
-                  }}>
-                    <summary>
-                      {m.tronque
-                        ? m.chapitres.length === 1
-                          ? t('maj.voir.tronque1', { reste: m.total - 1 })
-                          : t('maj.voir.tronque', { n: m.chapitres.length, reste: m.total - m.chapitres.length })
-                        : t('maj.voir1')}
-                    </summary>
-                    <ul className="maj-chapitres">
-                      {m.chapitres.map((c) => (
-                        <li key={c.url}>
-                          <span>{c.titre}</span>
-                          {c.depose_le ? (
-                            <time dateTime={new Date(c.depose_le).toISOString()}>
-                              {depuis(t, c.depose_le)}
-                            </time>
-                          ) : null}
-                        </li>
-                      ))}
-                      {m.tronque && m.total > m.chapitres.length && (
-                        <li className="muted">
-                          {m.total - m.chapitres.length === 1
-                            ? t('maj.et.pas.de.plus1')
-                            : t('maj.et.pas.de.plus', { n: m.total - m.chapitres.length })}
-                        </li>
-                      )}
-                    </ul>
-                  </details>
-                )}
-              </article>
-            ))}
-          </section>
-        )}
-
-        <div className="band">
-          {t('accueil.continuer')}
-          <label
-            className="recent-toggle"
-            title={t('accueil.incognito.note')}
-          >
-            <input
-              type="checkbox"
-              checked={incognito}
-              onChange={(e) => {
-                const hide = e.target.checked;
-                setIncognito(hide);
-                window.localStorage.setItem(INCOGNITO_KEY, hide ? '1' : '0');
-                void refreshShelf(hide);
-                // L'accueil a une troisième liste : les signets. Sans ce
-                // rechargement, l'interrupteur ne les touchait pas (mesuré le
-                // 2026-10-18 : aucun filtrage du tout côté commande).
-                void refreshSignets(undefined, hide);
-              }}
-            />
-            <span>{t('accueil.incognito')}</span>
-          </label>
-        </div>
-
-        {recent.length === 0 ? (
-          <p className="muted">{t('accueil.rien.a.reprendre')}</p>
-        ) : (
-          <div className="dl-grid">
-            {recent.map((h) => (
-              <article className="dl-card ouvrable" key={`${h.source}|${h.manga_url}`}>
-                <Vignette jeton={h.cover_token} titre={h.title} />
-                <div className="dl-body">
-                  <h3 className="dl-title">{h.title}</h3>
-                  <span className="muted dl-meta">
-                    {h.source}
-                    {h.chapter_title ? ` · ${h.chapter_title}` : ''}
-                  </span>
-                  <span className="muted dl-meta">
-                    {t('accueil.page.sur', {
-                      p: h.page_index + 1,
-                      n: h.page_count || '?',
-                      quand: depuis(t, h.read_at),
-                    })}
-                  </span>
-                  <div className="dl-actions">
-                    <button
-                      className="btn btn-primary"
-                      disabled={readerLoading}
-                      onClick={() => void resumeReading(h)}
-                    >
-                      {readerLoading ? t('accueil.ouverture') : t('accueil.reprendre')}
-                    </button>
-                    <button
-                      className="btn btn-ghost"
-                      aria-label={t('accueil.oublier.titre', { titre: h.title })}
-                      title={t('accueil.oublier.titre', { titre: h.title })}
-                      onClick={() => {
-                        void invoke('forget_history', {
-                          source: h.source,
-                          mangaUrl: h.manga_url,
-                        })
-                          .then(() => refreshShelf())
-                          .catch((e) => setError(t('erreur.purge', { raison: String(e) })));
-                      }}
-                    >
-                      {t('accueil.oublier')}
-                    </button>
-                  </div>
-                </div>
-                {/* La carte ouvre la fiche. Ce bouton est un FRÈRE du contenu, en
-                    surimpression : un `<button>` dans un `<button>` serait du HTML
-                    invalide, et un lecteur d'écran n'y verrait qu'un seul nom. Les
-                    actions restent au-dessus (`.dl-actions`) et cliquables. */}
-                <button
-                  className="dl-open"
-                  aria-label={t('accueil.fiche.titre', { titre: h.title })}
-                  title={t('accueil.fiche.titre', { titre: h.title })}
-                  onClick={() => void loadChapters(mangaDepuisHistorique(h))}
-                />
-              </article>
-            ))}
-          </div>
-        )}
-
-        {signets.length > 0 && (
-          <>
-            <div className="band">
-              {t('accueil.vos.signets')}
-              <span className="muted">
-                {t('accueil.pages.marquees', {
-                  n: signets.length,
-                  s: signets.length > 1 ? 's' : '',
-                })}
-              </span>
-            </div>
-            <div className="bm-list">
-              {signets.map((b) => (
-                <div
-                  className="bm"
-                  key={`${b.source}|${b.manga_url}|${b.chapter_url}|${b.page_index}`}
-                >
-                  <span className="bm-cover">
-                    <Vignette jeton={b.cover_token} titre={b.title} />
-                  </span>
-                  <span className="bm-text">
-                    <b>{b.title}</b>
-                    <span className="muted">
-                      {b.source}
-                      {b.chapter_title ? ` · ${b.chapter_title}` : ''} ·{' '}
-                      {t('accueil.page.sur', {
-                        p: b.page_index + 1,
-                        n: b.page_count,
-                        quand: depuis(t, b.created_at),
-                      })}
-                    </span>
-                  </span>
-                  <button className="btn" onClick={() => void ouvrirSignet(b)}>
-                    {t('accueil.rouvrir')}
-                  </button>
-                  <button
-                    className="btn btn-ghost"
-                    onClick={() => {
-                      const avant = signets;
-                      setSignets(avant.filter((x) => !memeSignet(x, b)));
-                      void invoke('remove_bookmark', {
-                        source: b.source,
-                        mangaUrl: b.manga_url,
-                        chapterUrl: b.chapter_url,
-                        pageIndex: b.page_index,
-                      })
-                        .then(() => refreshSignets())
-                        .catch((e) => {
-                          setSignets(avant);
-                          setError(t('erreur.signet', { raison: String(e) }));
-                        });
-                    }}
-                  >
-                    {t('accueil.retirer')}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </>
-        )}
-
-        <div className="band">
-          {t('accueil.vos.favoris')}
-          {categories.length > 0 && favorites.length > 0 && (
-            <span className="chips" role="group" aria-label={t('reglages.categories')}>
-              <button
-                className="chip"
-                aria-pressed={filtreCategorie === 'all'}
-                onClick={() => setFiltreCategorie('all')}
-              >
-                {t('accueil.filtre.toutes')}
-              </button>
-              {categories.map((c) => (
-                <button
-                  key={c.id}
-                  className="chip"
-                  aria-pressed={filtreCategorie === c.id}
-                  onClick={() => setFiltreCategorie(c.id)}
-                >
-                  <span
-                    className="cat-dot"
-                    style={{ background: couleurCategorie(c.color) }}
-                    aria-hidden="true"
-                  />
-                  {c.name}
-                  {' ('}
-                  {favorites.filter((f) => f.category_id === c.id).length})
-                </button>
-              ))}
-              <button
-                className="chip"
-                aria-pressed={filtreCategorie === 'aucune'}
-                onClick={() => setFiltreCategorie('aucune')}
-              >
-                {t('accueil.filtre.sans', {
-                  n: favorites.filter((f) => f.category_id == null).length,
-                })}
-              </button>
-            </span>
-          )}
-          {favorites.length > 0 && (
-            <button
-              className="btn btn-ghost"
-              onClick={() => {
-                void invoke('clear_history')
-                  .then(() => refreshShelf())
-                  .catch((e) => setError(t('erreur.purge', { raison: String(e) })));
-              }}
-            >
-              {t('accueil.vider.historique')}
-            </button>
-          )}
-        </div>
-
-        {shelfCharge ? (
-          /* Pendant la lecture de la base, on ne dit surtout pas « aucun
-           * favori » : c'est faux pendant 1 393 ms mesurés, et l'utilisateur
-           * croit avoir perdu sa bibliothèque. */
-          <div className="manga-grid" aria-busy="true" aria-label={t('accueil.chargement')}>
-            {Array.from({ length: 6 }).map((_, i) => (
-              <div className="manga squelette-carte" key={i} aria-hidden="true">
-                <div className="manga-open">
-                  <span className="cover">
-                    <span className="thumb" />
-                  </span>
-                  <span className="label" />
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : favorites.length === 0 ? (
-          <p className="muted">{t('accueil.favoris.vide')}</p>
-        ) : favorisVisibles.length === 0 ? (
-          <p className="muted">{t('accueil.favoris.filtre.vide')}</p>
-        ) : (
-          <div className="manga-grid">
-            {favorisVisibles.map((f) => {
-              const m: Manga = {
-                url: f.manga_url,
-                title: f.title,
-                source: f.source,
-                coverUrl: f.cover_url,
-                coverToken: f.cover_token,
-                // Le classement voyage avec le favori : sans lui, ouvrir depuis
-                // l'accueil n'aurait aucun contexte et l'incognito ne pourrait
-                // rien masquer.
-                contentRating: f.content_rating,
-              };
-              return (
-                <div
-                  className="manga"
-                  key={`${f.source}|${f.manga_url}`}
-                  onClick={fermerInfobulle}
-                  onMouseEnter={(e) => entrerSurvol(m, e.currentTarget)}
-                  onMouseLeave={fermerInfobulle}
-                  onFocus={(e) => entrerSurvol(m, e.currentTarget)}
-                  onBlur={(e) => {
-                    if (
-                      !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))
-                    ) {
-                      fermerInfobulle();
-                    }
-                  }}
-                >
-                  <button
-                    className="manga-open"
-                    onClick={() => void loadChapters(m)}
-                    aria-label={t('accueil.ouvrir.favori', { titre: f.title })}
-                  >
-                    <span className="cover">
-                      <Vignette jeton={f.cover_token} titre={f.title} />
-                      {f.category_id != null && (
-                        <span
-                          className="cat-dot on-cover"
-                          style={{ background: couleurCategorie(f.category_color) }}
-                          title={
-                            categories.find((c) => c.id === f.category_id)?.name ?? 'Catégorie'
-                          }
-                          aria-hidden="true"
-                        />
-                      )}
-                    </span>
-                    <span className="label">{f.title}</span>
-                    <span className="recent-line fav-src">{f.source}</span>
-                  </button>
-                  <button
-                    className="fav-remove"
-                    aria-label={t('accueil.retirer.favori', { titre: f.title })}
-                    onClick={() => void toggleFavorite(m)}
-                  >
-                    ♥
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
       </main>
     );
   }

@@ -3936,8 +3936,18 @@ main select option {
   margin-bottom: var(--s5);
 }
 
+/* Grande carte et sélecteur de miniatures côte à côte : la carte prend la
+   place restante, le sélecteur reste à sa taille naturelle. */
+.une-corps {
+  display: flex;
+  align-items: stretch;
+  gap: var(--s4);
+}
+
 .une-carte {
   position: relative;
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(140px, 220px) minmax(0, 1fr);
   gap: var(--s4);
@@ -4007,10 +4017,25 @@ main select option {
   outline-offset: -2px;
 }
 
+/* Deux colonnes de miniatures à droite de la grande carte : cinq entrées
+   tiennent sur trois rangées, soit la hauteur de la carte. */
 .une-selector {
-  display: flex;
-  flex-wrap: wrap;
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, 64px);
+  align-content: start;
   gap: var(--s2);
+}
+
+@media (max-width: 700px) {
+  .une-corps {
+    flex-wrap: wrap;
+  }
+
+  .une-selector {
+    grid-template-columns: repeat(auto-fill, 64px);
+    width: 100%;
+  }
 }
 
 .une-mini {

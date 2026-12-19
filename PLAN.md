@@ -5860,3 +5860,21 @@ il se dit « jamais exécuté » tant que ce n'est pas fait.
 - Vérification sur le dossier principal, avec le code non commité de la refonte : `typecheck` 0, `lint` 0 erreur / 5 avertissements, `test` 242/242, `build` vert — et **l'avis de sécurité a disparu** de la sortie de build (plus aucune ligne `security|vulnerab|upgrade`).
 - Rapport envoyé : `pnpm --loglevel=error dlx next@16.6.0-canary.26 internal report-agent-upgrade 7ad4cafd-… success` → code 0.
 - `next-env.d.ts` modifié par le build, restauré. Aucun commit créé (règle du dépôt : rien sans demande).
+
+## 2026-12-19 - Accueil réduit à « À la une » et « Découverte », tirage robuste
+
+### Mini-plan
+
+1. Mesurer le signalement « l'accueil n'a pas changé » sur l'application réelle (journal des requêtes `latest` de la découverte).
+2. Corriger le tirage : une passe ratée n'efface plus une bonne passe, second tirage si le premier ne rend rien, bandeau visible même à vide.
+3. Réduire l'accueil aux deux sections demandées (retrait du flux de mises à jour, de « Continuer la lecture », des signets, des favoris, de l'incognito et des compteurs d'en-tête) et poser grande carte et miniatures côte à côte.
+4. Nettoyer les clés i18n devenues mortes, vérifier portes et harnais.
+
+### Résultats
+
+- Cause mesurée : sur les 12 sources tirées par les deux passes de démarrage, **9 requêtes `latest` ont échoué** (sources mortes) ; la seconde passe rendait donc une liste vide et **effaçait** les cartes de la première. Correctif : `setCartesDecouverte` garde les cartes précédentes quand la sélection n'a pas changé, un second tirage est tenté si le premier ne rend rien, et le bandeau « Découverte » reste affiché à vide.
+- `apps/desktop/app/page.tsx` : accueil = « À la une » (grande carte à gauche, 5 miniatures sélectrices en colonne de 2 à droite, empilées sous 700 px) + grille « Découverte » ; 387 lignes d'anciennes sections retirées ; états devenus inutiles supprimés (`majNonVus`, `filtreCategorie`, `favorisVisibles`) ; en-tête réduit au titre.
+- `apps/desktop/app/i18n.ts` : **27 clés mortes x 2 dictionnaires** retirées (flux de mises à jour, anciennes sections d'accueil) ; `i18n:check` : 478 clés FR/EN, aucune morte, aucune manquante.
+- `apps/desktop/app/globals.css` : `.une-corps` (grande carte + sélecteur côte à côte), `.une-selector` en grille de 2 colonnes de 64 px, repli sous 700 px.
+- Portes (`apps/desktop`) : `typecheck`, `lint` (0 erreur / 5 avertissements), `i18n:check`, `hooks:check`, `styles:check`, `pages:check`, `perso:check`, `lecteur:check`, `arrondi:check`, `ipc:check`, `moteur:check`, `chemins:check`, `libellés:check`, `français:check`, `test` 242/242 et `build` : vertes.
+- Harnais `.mesures/apercu-refonte-accueil.mjs` : passe ratée → cartes conservées (une=1, grille=19) ; état vide → bandeau + message visibles ; 0 erreur console ; 0 px de débordement (480 et 360 px inclus).

@@ -1,7 +1,6 @@
 package org.tatami.engine
 
 import org.koitharu.kotatsu.parsers.exception.AuthRequiredException
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -68,7 +67,7 @@ class ErreursTest {
 
     @Test
     fun `l_auth requise est reconnue directe et emballee`() {
-        val directe = AuthRequiredException(MangaParserSource.EXHENTAI)
+        val directe = AuthRequiredException(sourceDe("EXHENTAI"))
         assertNotNull(authRequise(directe), "l'exception directe doit etre reconnue")
 
         val emballee = IOException("canceled due to auth", directe)
@@ -79,7 +78,7 @@ class ErreursTest {
     fun `auth requise ne se confond pas avec un challenge`() {
         // Les deux sont des IOException : les confondre enverrait l'utilisateur
         // dans une fenetre de verification alors qu'il faut un compte.
-        val auth = AuthRequiredException(MangaParserSource.EXHENTAI)
+        val auth = AuthRequiredException(sourceDe("EXHENTAI"))
         assertNull(challengeDe(auth), "un 401 ne doit pas etre traite comme un challenge")
     }
 }

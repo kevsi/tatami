@@ -13,9 +13,12 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.koitharu.kotatsu.parsers.DirectParsersAccess
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
+import org.koitharu.kotatsu.parsers.ParsersBundle
 import org.koitharu.kotatsu.parsers.bitmap.Bitmap
 import org.koitharu.kotatsu.parsers.config.MangaSourceConfig
+import org.koitharu.kotatsu.parsers.core.ParsersBundleImpl
 import org.koitharu.kotatsu.parsers.model.MangaSource
 import org.koitharu.kotatsu.parsers.network.UserAgents
 
@@ -66,6 +69,19 @@ internal val challengeDebug: Boolean = System.getenv("TATAMI_CHALLENGE_DEBUG") !
 class EngineContext : MangaLoaderContext() {
 
     override val cookieJar: CookieJar = InMemoryCookieJar()
+
+    /**
+     * Les parseurs de cette version du moteur.
+     *
+     * Depuis la restructuration amont du 2026-11-13, tout accès à un parseur ou
+     * à la liste des sources passe par ici : l'application démarre avec les
+     * parseurs avec lesquels elle est compilée, et pourra un jour en charger
+     * d'autres sans mise à jour. C'est le seul endroit autorisé à nommer la
+     * copie compilée (`@DirectParsersAccess`), et il ne fait que s'en servir
+     * comme point de départ.
+     */
+    @OptIn(DirectParsersAccess::class)
+    override val parsers: ParsersBundle = ParsersBundleImpl
 
     /**
      * Catalogue des sources **natives**, construit une seule fois.

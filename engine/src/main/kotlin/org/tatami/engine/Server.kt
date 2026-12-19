@@ -21,13 +21,13 @@ import org.koitharu.kotatsu.parsers.model.MangaChapter
 import org.koitharu.kotatsu.parsers.model.MangaListFilter
 import org.koitharu.kotatsu.parsers.model.MangaListFilterOptions
 import org.koitharu.kotatsu.parsers.model.MangaPage
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
+import org.koitharu.kotatsu.parsers.model.ParserMangaSource
 
 const val PROTOCOL_VERSION = "0.2"
 const val ENGINE_VERSION = "0.1.0-SNAPSHOT"
 
 // Version des parsers épinglée : même valeur que build.gradle.kts (pas de tags/releases amont).
-const val PARSERS_VERSION = "b4df40e9"
+const val PARSERS_VERSION = "82591e00"
 
 private const val DEFAULT_TIMEOUT_MS = 120_000L
 
@@ -265,11 +265,10 @@ private fun err(id: String, code: String, message: String, url: String? = null):
     return JSONObject().put("id", id).put("ok", false).put("error", e).toString()
 }
 
-private fun parseSource(name: String): MangaParserSource = try {
-    MangaParserSource.valueOf(name)
-} catch (_: IllegalArgumentException) {
-    throw ParamException("unknown source: $name")
-}
+/** Résout un nom de source contre les parseurs **en service** (jamais contre la
+ *  copie compilée : la liste des sources peut venir d'un paquet plus récent). */
+private fun parseSource(context: EngineContext, name: String): ParserMangaSource =
+    context.parsers.findSource(name) ?: throw ParamException("unknown source: $name")
 
 /**
  * Webtoon à utiliser pour `getDetails`.
@@ -285,7 +284,7 @@ private fun mangaForDetails(
     sourceName: String,
     url: String,
     title: String,
-    source: MangaParserSource,
+    source: ParserMangaSource,
 ): Manga = cache.getManga(sourceName, url) ?: Manga(
     id = 0L,
     title = title.ifBlank { url },
@@ -516,14 +515,35 @@ const val CUSTOM_PREFIX = "custom:"
  * moteur. C'est ce qui autorise [EngineContext.sourcesNatives] à être mis en
  * cache sans invalidation.
  */
-internal fun construireCatalogueNatif(context: EngineContext): List<JSONObject> =
+internal fun construireCatalogueNatif(context: EngineContext): List<JSONObject> {
+    // **Cache disque.** Instancier les 1 396 parseurs coûte ~5,5 s au premier
+    // appel (mesuré le 2026-12-19 : `list_sources` de 10:48:08.587 à
+    // 10:48:14.119), contre 231 ms une fois le catalogue en mémoire. Le coût
+    // est le chargement des classes, pas le fil d'exécution : une version
+    // parallèle a été mesurée à 5,53 s, donc sans gain, et retirée. Le
+    // catalogue est une fonction pure de la révision des parseurs et des
+    // surcharges de domaine (cf. `SurchargeDomaine`), d'où une clé qui ne
+    // contient que ça : un nouveau JAR ou un domaine changé invalide le cache.
+    // Le dossier vient de Rust (`TATAMI_CACHE_DIR`), jamais du dossier
+    // d'installation, qui est en lecture seule en production.
+    val cle = "v1-${context.parsers.revision}-${SurchargeDomaine.empreinte()}"
+    val fichier = System.getenv("TATAMI_CACHE_DIR")
+        ?.let { java.io.File(it, "catalogue-natif-$cle.json") }
+    if (fichier != null && fichier.isFile) {
+        val relu = runCatching {
+            val arr = JSONArray(fichier.readText())
+            List(arr.length()) { arr.getJSONObject(it) }
+        }.getOrNull()
+        // Une entrée vide ou illisible se jette au lieu de se servir.
+        if (relu != null && relu.isNotEmpty()) return relu
+    }
     // RIMUSCANS (natif, kotatsu-parsers-redo) est cassé pour ce site : son
     // parseur ne renvoie qu'une page par chapitre (mesuré le 2026-10-17 :
     // Martial Peak ch.1 -> pages=1 alors que le site en sert 17). La source
     // personnalisée `custom:rimuscan` fait le même travail correctement.
     // On masque donc le natif pour éviter qu'un utilisateur le choisisse et
     // obtienne des .cbz à une page.
-    MangaParserSource.entries.filter { it.name != "RIMUSCANS" }.map { src ->
+    val construit = context.parsers.sources.filter { it.name != "RIMUSCANS" }.map { src ->
         val parser = context.newParserInstance(src)
         val sourceInfo = JSONObject()
             .put("name", src.name)
@@ -536,6 +556,15 @@ internal fun construireCatalogueNatif(context: EngineContext): List<JSONObject> 
         if (domaines.isNotEmpty()) sourceInfo.put("domains", JSONArray(domaines))
         sourceInfo
     }
+    if (fichier != null) {
+        // Échec d'écriture ignoré : le cache est un confort, pas une donnée.
+        runCatching {
+            fichier.parentFile?.mkdirs()
+            fichier.writeText(JSONArray(construit).toString())
+        }
+    }
+    return construit
+}
 
 // Heuristique de classification pour les sources personnalisees : si le script
 // ne fournit pas de contentRating, on tente d'inferer ADULT depuis les tags et
@@ -859,7 +888,7 @@ internal suspend fun dispatch(
     // Cloudflare ne pouvait jamais recevoir son `cf_clearance`, et l'erreur
     // `unknown source` — vraie de la `MangaParserSource`, fausse de la source.
     "setCookies" -> {
-        validerSourcePourCookies(scriptLoader, p.optString("source", ""))
+        validerSourcePourCookies(context, scriptLoader, p.optString("source", ""))
         appliquerCookies(context, p)
     }
 
@@ -874,14 +903,18 @@ internal suspend fun dispatch(
  * éprouvable sans passer par le protocole NDJSON. La visibilité reste bornée au
  * module : rien n'est exposé à l'appelant.
  */
-internal fun validerSourcePourCookies(loader: ScriptedSourceLoader, sourceName: String) {
+internal fun validerSourcePourCookies(
+    context: EngineContext,
+    loader: ScriptedSourceLoader,
+    sourceName: String,
+) {
     if (sourceName.startsWith(CUSTOM_PREFIX)) {
         val id = sourceName.removePrefix(CUSTOM_PREFIX)
         if (!loader.sources().containsKey(id)) {
             throw ParamException("unknown custom source: $id")
         }
     } else {
-        parseSource(sourceName) // valide le nom contre la librairie
+        parseSource(context, sourceName) // valide le nom contre les parseurs en service
     }
 }
 
@@ -891,12 +924,12 @@ internal fun validerSourcePourCookies(loader: ScriptedSourceLoader, sourceName: 
  * ## Pourquoi cette fonction existe
  *
  * `setCookies` était traité dans `dispatchNatif` seulement, dont la première
- * ligne est `parseSource(sourceName)` → `MangaParserSource.valueOf("custom:x")` →
+ * ligne résout le nom contre les parseurs natifs →
  * `ParamException("unknown source")`. Mesuré le 2026-10-15 : une source
  * personnalisée derrière un challenge Cloudflare ne pouvait donc **jamais**
  * recevoir son `cf_clearance`, et le cycle de vérification se répétait
- * indéfiniment. L'erreur disait « unknown source », ce qui est vrai de la
- * **`MangaParserSource`** mais trompeur : la source existe, elle n'est juste pas
+ * indéfiniment. L'erreur disait « unknown source », ce qui est vrai des
+ * **sources natives** mais trompeur : la source existe, elle n'est juste pas
  * une source de la librairie.
  *
  * ## Pourquoi elle ne valide plus le nom
@@ -1433,7 +1466,7 @@ private suspend fun dispatchNatif(
         // user-agent que le moteur : une clearance est émise pour un agent donné.
         .put("defaultUserAgent", context.getDefaultUserAgent())
 
-    "filterOptions" -> pool.avec(parseSource(p.reqString("source"))) { parser ->
+    "filterOptions" -> pool.avec(parseSource(context, p.reqString("source"))) { parser ->
         val options = parser.getFilterOptions()
         val tags = JSONArray()
         options.availableTags.forEach { tags.put(JSONObject().put("title", it.title).put("key", it.key)) }
@@ -1448,7 +1481,7 @@ private suspend fun dispatchNatif(
         val limit = p.optInt("limit", 20)
         val query = p.optString("query", "")
         val tagKeys = p.optJSONArray("tags")
-        pool.avec(parseSource(sourceName)) { parser ->
+        pool.avec(parseSource(context, sourceName)) { parser ->
             // availableSortOrders est un Set : on le convertit pour pouvoir choisir
             // un tri par son rang.
             val orders = parser.availableSortOrders.toList()
@@ -1483,7 +1516,7 @@ private suspend fun dispatchNatif(
         val query = p.reqString("query")
         val offset = p.optInt("offset", 0)
         val limit = p.optInt("limit", 20)
-        pool.avec(parseSource(sourceName)) { parser ->
+        pool.avec(parseSource(context, sourceName)) { parser ->
             val order = parser.availableSortOrders.first()
             val filter = MangaListFilter(
                 query = query,
@@ -1501,7 +1534,7 @@ private suspend fun dispatchNatif(
         val sourceName = p.reqString("source")
         val url = p.reqString("url")
         val title = p.optString("mangaTitle", "")
-        val parsed = parseSource(sourceName)
+        val parsed = parseSource(context, sourceName)
         val seed = mangaForDetails(cache, sourceName, url, title, parsed)
         val full = pool.avec(parsed) { it.getDetails(seed) }
         cache.putManga(sourceName, full)
@@ -1512,7 +1545,7 @@ private suspend fun dispatchNatif(
         val sourceName = p.reqString("source")
         val mangaUrl = p.reqString("mangaUrl")
         val title = p.optString("mangaTitle", "")
-        val parsed = parseSource(sourceName)
+        val parsed = parseSource(context, sourceName)
         val seed = mangaForDetails(cache, sourceName, mangaUrl, title, parsed)
         val full = pool.avec(parsed) { it.getDetails(seed) }
         val list = full.chapters ?: emptyList()
@@ -1528,7 +1561,7 @@ private suspend fun dispatchNatif(
         val chapterUrl = p.reqString("chapterUrl")
         val cached = cache.getChapter(sourceName, chapterUrl)
             ?: throw ParamException("unknown chapter url, call chapters first: $chapterUrl")
-        val list = pool.avec(parseSource(sourceName)) { it.getPages(cached) }
+        val list = pool.avec(parseSource(context, sourceName)) { it.getPages(cached) }
         cache.putPages(sourceName, list)
         val arr = JSONArray()
         list.forEachIndexed { i, page -> arr.put(pageToJson(i, page)) }
@@ -1556,7 +1589,7 @@ private suspend fun dispatchNatif(
         // débrouille la réponse. Le referer est calculé **dedans**, parce que
         // seule la source connaît son domaine — même règle que pour une page de
         // chapitre, mesurée le 2026-10-16.
-        val (bytes, contentType) = pool.avec(parseSource(sourceName)) { parser ->
+        val (bytes, contentType) = pool.avec(parseSource(context, sourceName)) { parser ->
             val referer = cached?.publicUrl?.takeIf { it.startsWith("http") }
                 ?: p.optString("referer", "").takeIf { it.startsWith("http") }
                 ?: refererImage(parser.domain, coverUrl)
@@ -1572,7 +1605,7 @@ private suspend fun dispatchNatif(
         val pageUrl = p.reqString("pageUrl")
         val cached = cache.getPage(sourceName, pageUrl)
             ?: throw ParamException("unknown page url, call pages first: $pageUrl")
-        val imageUrl = pool.avec(parseSource(sourceName)) { it.getPageUrl(cached) }
+        val imageUrl = pool.avec(parseSource(context, sourceName)) { it.getPageUrl(cached) }
         // Garde-fou : une URL d'image vide n'est pas une adresse à aller
         // chercher. Sans ce test, le client HTTP partait sur l'origine du site
         // et renvoyait sa page d'accueil — mesuré : 45 entrées HTML identiques
@@ -1600,7 +1633,7 @@ private suspend fun dispatchNatif(
         // rejouée : elle est réelle, et la rejouer doublerait les requêtes d'un
         // chapitre dont les pages manquent — mesuré sur `custom:mangadex-api`
         // (ch. 3 : 15 pages sur 15 en 404, sans corps).
-        val rapide = pool.horsVerrou(parseSource(sourceName)) { parser ->
+        val rapide = pool.horsVerrou(parseSource(context, sourceName)) { parser ->
             // **Le referer est celui de la source, pas celui de l'image.** Le
             // chemin natif envoyait l'URL de l'image elle-même ; mesuré le
             // 2026-10-16, un CDN qui sert les chapitres depuis un autre domaine
@@ -1612,7 +1645,7 @@ private suspend fun dispatchNatif(
             if (estImageProbable(rapide.first)) {
                 rapide
             } else {
-                pool.avec(parseSource(sourceName)) { parser ->
+                pool.avec(parseSource(context, sourceName)) { parser ->
                     fetch_octets(context, imageUrl, refererImage(parser.domain, imageUrl))
                 }
             }

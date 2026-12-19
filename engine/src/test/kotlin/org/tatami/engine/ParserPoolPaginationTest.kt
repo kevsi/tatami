@@ -7,7 +7,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.koitharu.kotatsu.parsers.model.MangaListFilter
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -35,7 +34,7 @@ import kotlin.test.assertTrue
  */
 class ParserPoolPaginationTest {
 
-    private val source = MangaParserSource.EXHENTAI
+    private val source = sourceDe("EXHENTAI")
 
     @Test
     fun `la page 2 d'EXHENTAI est atteignable et differente de la page 1`() {
@@ -72,11 +71,11 @@ class ParserPoolPaginationTest {
     fun `le pool conserve une instance par source et n'explose pas en memoire`() {
         val pool = ParserPool(EngineContext(), maxSources = 4)
         val sources = listOf(
-            MangaParserSource.MANGADEX,
-            MangaParserSource.SEIMANGA,
-            MangaParserSource.MANGASORIGINES,
-            MangaParserSource.REMANGA,
-            MangaParserSource.MANGALIB,
+            sourceDe("MANGADEX"),
+            sourceDe("SEIMANGA"),
+            sourceDe("MANGASORIGINES"),
+            sourceDe("REMANGA"),
+            sourceDe("MANGALIB"),
         )
         runBlocking {
             sources.forEach { pool.avec(it) { p -> p.availableSortOrders.size } }
@@ -90,7 +89,7 @@ class ParserPoolPaginationTest {
     @Test
     fun `deux requetes concurrentes sur la meme source ne se marchent pas dessus`() {
         val pool = ParserPool(EngineContext())
-        val source = MangaParserSource.MANGADEX
+        val source = sourceDe("MANGADEX")
         val resultats = java.util.concurrent.ConcurrentLinkedQueue<Int>()
         runBlocking {
             // Sans verrou, ces deux appels se disputeraient le meme
@@ -107,12 +106,12 @@ class ParserPoolPaginationTest {
 
     @Test
     fun `une entree reservee par deux appels ne peut pas etre evincee`() = runBlocking {
-        val source = MangaParserSource.MANGADEX
+        val source = sourceDe("MANGADEX")
         val extras = listOf(
-            MangaParserSource.SEIMANGA,
-            MangaParserSource.MANGASORIGINES,
-            MangaParserSource.REMANGA,
-            MangaParserSource.MANGALIB,
+            sourceDe("SEIMANGA"),
+            sourceDe("MANGASORIGINES"),
+            sourceDe("REMANGA"),
+            sourceDe("MANGALIB"),
         )
         val pool = ParserPool(EngineContext(), maxSources = 2)
         val aPret = CountDownLatch(1)

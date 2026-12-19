@@ -35,7 +35,11 @@ object SourceLocaleIndex {
     private fun scan(): Map<String, String> {
         val out = HashMap<String, String>()
         val uri = runCatching {
-            org.koitharu.kotatsu.parsers.model.MangaParserSource::class.java
+            // Le contrat (`ParserMangaSource`) vit dans le même JAR que les
+            // parseurs : son emplacement est celui à scanner. L'enum compilée
+            // (`MangaParserSource`) est réservée au paquet de départ depuis la
+            // restructuration amont du 2026-11-13.
+            org.koitharu.kotatsu.parsers.model.ParserMangaSource::class.java
                 .protectionDomain.codeSource.location.toURI()
         }.getOrNull() ?: return out
         val jar = File(uri)

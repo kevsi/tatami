@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
 
 /**
  * Le verrou de source est pris par `avec`, **pas** par `horsVerrou`.
@@ -29,7 +28,7 @@ import org.koitharu.kotatsu.parsers.model.MangaParserSource
  */
 class ParserPoolHorsVerrouTest {
 
-    private val source = MangaParserSource.MANGADEX
+    private val source = sourceDe("MANGADEX")
     private val pool = ParserPool(EngineContext())
 
     @Test

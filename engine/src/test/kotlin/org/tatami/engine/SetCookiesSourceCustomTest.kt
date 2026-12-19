@@ -100,7 +100,7 @@ class SetCookiesSourceCustomTest {
             // déposer dans le magasin. Ouvrir le chemin ne doit pas devenir une
             // porte ouverte.
             val e = assertFailsWith<IllegalArgumentException> {
-                validerSourcePourCookies(loader, "custom:fantome")
+                validerSourcePourCookies(context, loader, "custom:fantome")
             }
             assertTrue(
                 e.message!!.contains("unknown custom source"),
@@ -108,7 +108,7 @@ class SetCookiesSourceCustomTest {
             )
 
             // La source connue passe.
-            validerSourcePourCookies(loader, "custom:connue")
+            validerSourcePourCookies(context, loader, "custom:connue")
         } finally {
             loader.arreter()
             dossier.deleteRecursively()
@@ -120,7 +120,7 @@ class SetCookiesSourceCustomTest {
         val context = EngineContext()
         val loader = ScriptedSourceLoader(nouveauDossier("natif"), context.httpClient)
         assertFailsWith<IllegalArgumentException> {
-            validerSourcePourCookies(loader, "SOURCE_QUI_N_EXISTE_PAS")
+            validerSourcePourCookies(context, loader, "SOURCE_QUI_N_EXISTE_PAS")
         }
     }
 

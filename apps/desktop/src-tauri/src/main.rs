@@ -137,11 +137,7 @@ fn main() {
     let (java, classpath) = sidecar_paths(resource_dir.as_deref());
     tracing::info!("sidecar java={}", java.display());
     let sup: Arc<Supervisor> = Supervisor::new(java, classpath);
-    let cache_dir = std::env::var("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("Tatami")
-        .join("cache");
+    let cache_dir = pagecache::dossier_cache();
     // Cache d'images (pagecache) et cache de métadonnées (listes) vivent sous le
     // même dossier : le second est un sous-dossier parce que ses fichiers se
     // purgent par âge/plafond, indépendamment des images.

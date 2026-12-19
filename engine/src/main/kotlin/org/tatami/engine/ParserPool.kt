@@ -6,7 +6,7 @@ import okhttp3.Interceptor
 import okhttp3.Request
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaParser
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
+import org.koitharu.kotatsu.parsers.model.ParserMangaSource
 import org.koitharu.kotatsu.parsers.model.MangaSource
 import java.util.LinkedHashMap
 
@@ -159,7 +159,7 @@ internal class ParserPool(
      * simple `getPageUrl` puis `lire`. C'est attrapé le jour où un test a
      * TimeoutError au lieu d'échouer. Sortir d'abord, puis rentrer.
      */
-    suspend fun <T> avec(source: MangaParserSource, bloc: suspend (MangaParser) -> T): T {
+    suspend fun <T> avec(source: ParserMangaSource, bloc: suspend (MangaParser) -> T): T {
         val entry = entryPour(source)
         try {
             return entry.mutex.withLock {
@@ -211,7 +211,7 @@ internal class ParserPool(
      * donc l'éviction LRU ne peut pas retirer ce parser sous les pieds de
      * l'appel en cours.
      */
-    fun <T> horsVerrou(source: MangaParserSource, bloc: (MangaParser) -> T): T {
+    fun <T> horsVerrou(source: ParserMangaSource, bloc: (MangaParser) -> T): T {
         val entry = entryPour(source)
         try {
             val precedent = ParserActif.lire()
@@ -233,7 +233,7 @@ internal class ParserPool(
         }
     }
 
-    private fun entryPour(source: MangaParserSource): Entry = synchronized(garde) {
+    private fun entryPour(source: ParserMangaSource): Entry = synchronized(garde) {
         val cle = source.name
         entries[cle]?.let {
             it.utilisateurs++
@@ -260,7 +260,7 @@ internal class ParserPool(
         get() = synchronized(garde) { entries.size }
 
     /** Réservations simultanées d'une source, sans modifier l'ordre LRU. */
-    internal fun utilisateurs(source: MangaParserSource): Int =
+    internal fun utilisateurs(source: ParserMangaSource): Int =
         synchronized(garde) {
             entries.entries.firstOrNull { it.key == source.name }?.value?.utilisateurs ?: 0
         }

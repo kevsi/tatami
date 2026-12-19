@@ -7,7 +7,6 @@ import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -161,7 +160,7 @@ class ZenMangaInterceptionTest {
         // `Mutex` n'est pas réentrant : c'est un piège qui se voit par un
         // timeout, pas par un échec propre.
         val pool = ParserPool(EngineContext())
-        val source = MangaParserSource.ZENMANGA
+        val source = sourceDe("ZENMANGA")
         val premier = pool.avec(source) { it.getFilterOptions().availableTags.size }
         val second = pool.avec(source) { it.getFilterOptions().availableTags.size }
         assertTrue(premier > 0, "la premiere requete doit repondre")

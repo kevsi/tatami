@@ -5,7 +5,6 @@ import java.io.FileOutputStream
 import java.io.PrintStream
 import kotlinx.coroutines.runBlocking
 import org.koitharu.kotatsu.parsers.model.MangaListFilter
-import org.koitharu.kotatsu.parsers.model.MangaParserSource
 
 // CLI de test (phase 0.4) : lister les sources, chercher dans une source.
 // Mode serveur (phase 0.6) : boucle NDJSON sur stdio, voir contract/.
@@ -27,13 +26,18 @@ fun main(args: Array<String>) {
     when (args[0]) {
         "serve" -> serve()
         "list-sources" -> {
-            val entries = MangaParserSource.entries
+            // La liste vient du paquet de parseurs en service, jamais de la
+            // copie compilée avec l'application (restructuration amont du
+            // 2026-11-13).
+            val entries = context.parsers.sources
             println("sources: ${entries.size}")
             entries.forEach { println(it.name) }
         }
         "search" -> {
             require(args.size >= 3) { "usage: search <SOURCE> <query>" }
-            val source = MangaParserSource.valueOf(args[1])
+            val source = requireNotNull(context.parsers.findSource(args[1])) {
+                "source inconnue : ${args[1]}"
+            }
             val query = args.drop(2).joinToString(" ")
             runBlocking {
                 val parser = context.newParserInstance(source)

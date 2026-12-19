@@ -33,4 +33,8 @@ internal object SurchargeDomaine {
     )
 
     fun pour(source: MangaSource): String? = REMPLACEMENTS[source.name]
+
+    /** Empreinte stable de la table, pour les clés de cache du catalogue. */
+    fun empreinte(): String =
+        REMPLACEMENTS.entries.sortedBy { it.key }.joinToString(";") { "${it.key}=${it.value}" }
 }

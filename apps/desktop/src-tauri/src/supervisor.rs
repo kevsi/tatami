@@ -527,6 +527,9 @@ impl Supervisor {
         // la production refuse.
         cmd.args(SPAWN_ARGS);
         cmd.args(["-cp", &self.classpath, "org.tatami.engine.MainKt", "serve"]);
+        // Dossier où le moteur peut écrire son cache de catalogue natif : le
+        // dossier d'installation, lui, est en lecture seule en production.
+        cmd.env("TATAMI_CACHE_DIR", crate::pagecache::dossier_cache());
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());

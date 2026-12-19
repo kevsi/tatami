@@ -430,6 +430,19 @@ fn seed_b(s: &str, u: &str) -> u64 {
     h.finish()
 }
 
+/// Dossier du cache applicatif (`%APPDATA%\Tatami\cache`).
+///
+/// Un seul endroit qui décide du chemin : le cache d'images, celui des
+/// métadonnées et le cache du catalogue natif du moteur (passé en
+/// `TATAMI_CACHE_DIR` au sidecar) doivent vivre sous le même dossier.
+pub fn dossier_cache() -> std::path::PathBuf {
+    std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("Tatami")
+        .join("cache")
+}
+
 /// Récupère (cache disque, fichier local, sinon moteur) les octets + content-type.
 ///
 /// L'ordre est toujours le même : le `.cbz` local d'abord (lecture hors ligne),

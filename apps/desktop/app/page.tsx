@@ -3978,6 +3978,10 @@ export default function Home() {
   ) {
     const useTags = opts?.tags ?? activeTags;
     const useQuery = opts?.query ?? mangaQuery;
+    // EXHENTAI utilise des pages de 25 côté parser Kotatsu
+    // (`PagedMangaParser`, pageSize=25). Aligner la fenêtre demandée évite
+    // que ses offsets tombent au milieu d'une page.
+    const taillePageSource = s.name === 'EXHENTAI' ? 25 : pageSize;
     setSelected(s);
     grilleSource.current = s.name;
     // **L'erreur et le bandeau de challenge ne survivent pas au changement
@@ -4010,7 +4014,7 @@ export default function Home() {
       const requete = {
         source: s.name,
         offset,
-        limit: pageSize,
+        limit: taillePageSource,
         query: useQuery,
         tags: useTags,
         contentRating: rating === 'ALL' ? '' : rating,
@@ -4070,7 +4074,7 @@ export default function Home() {
       // faisait boucler l'interface sur la même page. C'est l'interface qui
       // doit avancer par la fenêtre qu'elle a demandée, sinon elle demande un
       // décalage qu'aucun jeu de résultats ne peut servir.
-      setLatestOffset(offset + pageSize);
+      setLatestOffset(offset + taillePageSource);
       // Une source qui renvoie 0 au-delà de la première page ne pagine pas
       // (mesuré sur EXHENTAI) : on masque le bouton au lieu de le laisser
       // promising des résultats qui n'existent pas.

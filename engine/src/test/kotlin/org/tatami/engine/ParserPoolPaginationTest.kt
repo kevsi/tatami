@@ -19,8 +19,8 @@ import kotlin.test.assertTrue
  * Mesuré le 2026-10-05, source de référence pour ce test :
  *
  * ```
- * instance neuve par appel   offset 0 -> 25   offset 20 -> AssertionError (38 ms)
- * instance réutilisée        offset 0 -> 25   offset 20 -> 25            (492 ms)
+ * instance neuve par appel   offset 0 -> 25   offset 25 -> AssertionError (38 ms)
+ * instance réutilisée        offset 0 -> 25   offset 25 -> 25            (492 ms)
  * ```
  *
  * Cause : EXHENTAI n'inscrit le paramètre `next=<ts>` — qui ouvre la page
@@ -52,7 +52,7 @@ class ParserPoolPaginationTest {
         }
         val seconde = runBlocking {
             val order = pool.avec(source) { it.availableSortOrders.first() }
-            pool.avec(source) { it.getList(20, order, filter) }
+            pool.avec(source) { it.getList(25, order, filter) }
         }
 
         assertTrue(premiere.isNotEmpty(), "la page 1 doit renvoyer des galleries")

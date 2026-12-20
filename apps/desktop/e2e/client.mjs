@@ -93,7 +93,7 @@ export async function jusqua(evaluer, expression, { delai = 20000, pas = 250, qu
 export async function reinitialiser({ envoyer, evaluer }) {
   await envoyer('Page.reload');
   await pause(1500);
-  await jusqua(evaluer, `document.querySelectorAll('[role=tab]').length === 4`, {
+  await jusqua(evaluer, `document.querySelectorAll('[role=tab]').length === 5`, {
     delai: 30000,
     quoi: 'la barre d’onglets après rechargement',
   });

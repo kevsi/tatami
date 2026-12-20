@@ -1,0 +1,4 @@
+# Dépendances et sorties de build (jamais versionnées)
+node_modules/
+.next/
+out/

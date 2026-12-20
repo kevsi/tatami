@@ -298,6 +298,10 @@ fn main() {
             library::remove_chapters,
             shelf::list_favorites,
             shelf::set_favorite,
+            shelf::list_read_chapters,
+            shelf::set_chapter_read,
+            shelf::mark_chapters_read,
+            shelf::note_chapters_total,
             shelf::save_progress,
             shelf::note_content_rating,
             shelf::list_recent,
@@ -334,6 +338,7 @@ fn main() {
             challenge::cancel_challenge,
             challenge::webview_lire,
             custom_source::importer_source,
+            custom_source::enregistrer_exemple_source,
             custom_source::lister_sources_custom,
             custom_source::supprimer_source_custom,
             maj::etat_maj,
@@ -348,6 +353,9 @@ fn main() {
             // Clone AVANT le `move` ci-dessous : le planificateur a besoin du
             // même superviseur, et `async move` consomme la variable.
             let pour_planificateur = handle.clone();
+            // Et un second clone : l'auto-téléchargement des nouveautés passe
+            // par le même superviseur, en tâche de fond.
+            let pour_auto_telechargement = handle.clone();
             tauri::async_runtime::spawn(async move { handle.run().await });
 
             // Tâche 3.1 : le planificateur tourne en tâche de fond, à côté du
@@ -361,6 +369,7 @@ fn main() {
                 scheduler::moteur(pour_planificateur),
                 base,
                 app.handle().clone(),
+                pour_auto_telechargement,
                 arret,
             ));
 

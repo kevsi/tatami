@@ -1,14 +1,20 @@
 /**
- * Source scriptée : Rimu Scans (https://rimuscan.fr)
- * =================================================
+ * Source scriptée : Rimu Scans (https://rimucomics.com)
+ * ====================================================
  *
- * Le parseur natif `RIMUSCANS` vise **déjà** le bon domaine (`rimuscan.fr`,
- * lu dans le bytecode) et le site répond 200 — mais il ne trouve rien. Ce
- * n'est donc pas une migration d'adresse : c'est un parseur inadapté. Le site
- * est une application **Next.js**, sans une seule classe Madara. D'où « 200 OK
- * sans résultat » dans `contract/sources-etat.json`.
+ * Le site a changé de domaine le 2026-12-19 : rimuscan.fr → rimucomics.com,
+ * même application Next.js (le payload porte toujours `\"series\"`,
+ * `/manga/<slug>`, `/read/<slug>/<n>` et `/uploads/mangas/`, vérifié sur le
+ * HTML servi). Seul `baseUrl` porte l'adresse : tout le reste s'en déduit.
  *
- * Tout ce qui suit est mesuré le 2026-10-13 sur le HTML réel.
+ * Le parseur natif `RIMUSCANS` vise le domaine lu dans le bytecode, et le
+ * site répond 200 — mais il ne trouve rien. Ce n'est pas une migration
+ * d'adresse : c'est un parseur inadapté. Le site est une application
+ * **Next.js**, sans une seule classe Madara. D'où « 200 OK sans résultat »
+ * dans `contract/sources-etat.json`.
+ *
+ * Tout ce qui suit est mesuré le 2026-10-13 sur le HTML réel (de l'époque,
+ * rimuscan.fr).
  *
  * ## Pourquoi aucune regex ne cherche les `\"`
  *
@@ -33,7 +39,8 @@
  *  - Pages : `\"url\":\"\/uploads\/mangas/<slug>/chapters/<n>/<page>.jpg?v=…\"`.
  *    Le HTML n'en rend qu'une partie ; le payload en a toutes.
  *  - **Les images exigent un `Referer`** : la même URL répond 403 sans, et
- *    200 (786 715 octets) avec `Referer: https://rimuscan.fr/`. L'origine
+ *    200 (786 715 octets) avec `Referer: https://rimuscan.fr/` (l'origine du
+ *    domaine courant aujourd'hui). L'origine
  *    seule suffit. Le chemin **natif** du moteur envoie déjà un `Referer`
  *    (`fetch_octets`) ; le chemin scripté non — aligné le 2026-10-13.
  *
@@ -45,7 +52,7 @@ var SOURCE = {
     id: "rimuscan",
     name: "Rimu Scans",
     lang: "fr",
-    baseUrl: "https://rimuscan.fr",
+    baseUrl: "https://rimucomics.com",
 
     // La séquence Literally « backslash + guillemet » du payload. Écrite par
     // codes de caractères pour qu'aucun lecteur ne la prenne pour un échappement.
@@ -310,7 +317,7 @@ var SOURCE = {
             vus[brut] = true;
             // `brut` est extrait **après** `/uploads/mangas/` : le préfixe a été
             // consommé par la recherche, il faut donc le remettre, sinon les
-            // URL sortent amputées — mesuré, `https://rimuscan.fr/<slug>/…`.
+            // URL sortent amputées — mesuré, `https://rimucomics.com/<slug>/…`.
             pages.push({
                 id: String(pages.length + 1),
                 url: SOURCE.baseUrl + "/uploads/mangas/" + brut

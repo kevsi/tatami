@@ -178,6 +178,36 @@ pub async fn importer_source(
     importer_source_impl(&store, chemin, &sources_dir()).map(Some)
 }
 
+/// Enregistre l'exemple de script de source dans un fichier choisi par
+/// l'utilisateur (demandé le 2026-12-19 : pouvoir lire comment ça marche, et
+/// le donner à une IA).
+///
+/// Le contenu est **embarqué à la compilation** (`include_str!`) : aucune
+/// ressource à résoudre au runtime, et le fichier enregistré est exactement
+/// celui du dépôt. Le dialogue s'ouvre ici, comme pour l'import : aucun chemin
+/// ne traverse l'IPC.
+#[tauri::command]
+pub async fn enregistrer_exemple_source(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let contenu = include_str!("../resources/exemple-source.js");
+    let choisi = app
+        .dialog()
+        .file()
+        .set_title("Exemple de source (.js)")
+        .set_file_name("exemple-source.js")
+        .add_filter("JavaScript", &["js"])
+        .blocking_save_file();
+    let Some(chemin) = choisi else {
+        return Ok(None);
+    };
+    let chemin = chemin
+        .into_path()
+        .map_err(|e| format!("chemin choisi illisible : {e}"))?;
+    std::fs::write(&chemin, contenu)
+        .map_err(|e| format!("écriture de l'exemple impossible : {e}"))?;
+    Ok(Some(chemin.to_string_lossy().to_string()))
+}
+
 /// Liste les sources personnalisées installées.
 #[tauri::command]
 pub async fn lister_sources_custom(

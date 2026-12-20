@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Version du schéma attendue par ce binaire.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 #[derive(Serialize)]
 pub struct Favorite {
@@ -36,6 +36,12 @@ pub struct Favorite {
     pub category_id: Option<i64>,
     /// Index de couleur de cette catégorie, déjà résolu par la jointure.
     pub category_color: Option<u8>,
+    /// Nombre total de chapitres de la série, mémorisé au dernier chargement
+    /// de la fiche. `0` = inconnu (la série n'a jamais été ouverte en détail).
+    pub chapters_total: i64,
+    /// Chapitres marqués lus pour cette série, borné par `chapters_total`
+    /// quand celui-ci est connu.
+    pub chapters_read: i64,
 }
 
 #[derive(Serialize)]
@@ -550,6 +556,29 @@ impl Store {
                 "#,
         )
         .map_err(|e| format!("migration v12 : {e}"))?;
+        // v13 : chapitres lus par série, et nombre total de chapitres retenu
+        // sur le favori pour afficher « X/Y chapitres lus » dans la
+        // bibliothèque sans ouvrir chaque fiche. Création par PRÉSENCE comme
+        // v9/v12 : une base estampillée par un binaire intermédiaire ne doit
+        // pas sauter la table pour toujours.
+        tx.execute_batch(
+            r#"
+                CREATE TABLE IF NOT EXISTS chapter_reads (
+                    source      TEXT    NOT NULL,
+                    manga_url   TEXT    NOT NULL,
+                    chapter_url TEXT    NOT NULL,
+                    read_at     INTEGER NOT NULL,
+                    PRIMARY KEY (source, manga_url, chapter_url)
+                );
+                "#,
+        )
+        .map_err(|e| format!("migration v13 : {e}"))?;
+        Self::ensure_column(
+            &tx,
+            "favorites",
+            "chapters_total",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         // v11 : suppression des tables du sous-système de traduction.
         //
         // Elles étaient créées par les blocs v8 (`page_translations`, `blocks`)
@@ -749,7 +778,9 @@ impl Store {
             .map_err(|_| "base verrouillée".to_string())?;
         let sql = if hide_adult {
             "SELECT f.source, f.manga_url, f.title, f.cover_url, f.content_rating,
-                    f.added_at, f.category_id, c.color
+                    f.added_at, f.category_id, c.color, f.chapters_total,
+                    (SELECT COUNT(*) FROM chapter_reads r
+                     WHERE r.source = f.source AND r.manga_url = f.manga_url)
              FROM favorites f
              LEFT JOIN categories c ON c.id = f.category_id
              WHERE f.content_rating IS NULL
@@ -757,7 +788,9 @@ impl Store {
              ORDER BY f.added_at DESC, f.title ASC"
         } else {
             "SELECT f.source, f.manga_url, f.title, f.cover_url, f.content_rating,
-                    f.added_at, f.category_id, c.color
+                    f.added_at, f.category_id, c.color, f.chapters_total,
+                    (SELECT COUNT(*) FROM chapter_reads r
+                     WHERE r.source = f.source AND r.manga_url = f.manga_url)
              FROM favorites f
              LEFT JOIN categories c ON c.id = f.category_id
              ORDER BY f.added_at DESC, f.title ASC"
@@ -765,6 +798,15 @@ impl Store {
         let mut stmt = conn.prepare(sql).map_err(|e| format!("favoris : {e}"))?;
         let rows = stmt
             .query_map([], |r| {
+                let chapters_total: i64 = r.get(8)?;
+                let lus: i64 = r.get(9)?;
+                // Un chapitre retiré de la source laisse sa marque « lu » en
+                // base : le compteur ne doit pas annoncer 8/7.
+                let chapters_read = if chapters_total > 0 {
+                    lus.min(chapters_total)
+                } else {
+                    lus
+                };
                 Ok(Favorite {
                     source: r.get(0)?,
                     manga_url: r.get(1)?,
@@ -775,11 +817,118 @@ impl Store {
                     added_at: r.get(5)?,
                     category_id: r.get(6)?,
                     category_color: r.get::<_, Option<i64>>(7)?.map(|c| c as u8),
+                    chapters_total,
+                    chapters_read,
                 })
             })
             .map_err(|e| format!("favoris : {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("favoris : {e}"))
+    }
+
+    // ---------- Chapitres lus ----------
+
+    /// URLs des chapitres marqués lus pour une série.
+    pub fn list_read_chapters(&self, source: &str, manga_url: &str) -> Result<Vec<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "base verrouillée".to_string())?;
+        let mut req = conn
+            .prepare(
+                "SELECT chapter_url FROM chapter_reads
+                 WHERE source = ?1 AND manga_url = ?2
+                 ORDER BY read_at DESC",
+            )
+            .map_err(|e| format!("chapitres lus : {e}"))?;
+        let rows = req
+            .query_map(params![source, manga_url], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("chapitres lus : {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("chapitres lus : {e}"))
+    }
+
+    /// Marque (ou démarque) un chapitre lu.
+    pub fn set_chapter_read(
+        &self,
+        source: &str,
+        manga_url: &str,
+        chapter_url: &str,
+        read: bool,
+    ) -> Result<(), String> {
+        self.mark_chapters_read(source, manga_url, &[chapter_url.to_string()], read)
+    }
+
+    /// Marque en lot une liste de chapitres. Idempotent : marquer deux fois
+    /// un chapitre déjà lu ne crée pas de doublon (clé primaire + upsert).
+    pub fn mark_chapters_read(
+        &self,
+        source: &str,
+        manga_url: &str,
+        chapter_urls: &[String],
+        read: bool,
+    ) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "base verrouillée".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("chapitres lus : {e}"))?;
+        if read {
+            let now = now_ms();
+            {
+                let mut req = tx
+                    .prepare(
+                        "INSERT INTO chapter_reads (source, manga_url, chapter_url, read_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(source, manga_url, chapter_url)
+                         DO UPDATE SET read_at = excluded.read_at",
+                    )
+                    .map_err(|e| format!("chapitres lus : {e}"))?;
+                for u in chapter_urls {
+                    req.execute(params![source, manga_url, u, now])
+                        .map_err(|e| format!("chapitres lus : {e}"))?;
+                }
+            }
+        } else {
+            let mut req = tx
+                .prepare(
+                    "DELETE FROM chapter_reads
+                     WHERE source = ?1 AND manga_url = ?2 AND chapter_url = ?3",
+                )
+                .map_err(|e| format!("chapitres lus : {e}"))?;
+            for u in chapter_urls {
+                req.execute(params![source, manga_url, u])
+                    .map_err(|e| format!("chapitres lus : {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("chapitres lus : validation : {e}"))?;
+        Ok(())
+    }
+
+    /// Retient le nombre total de chapitres d'une série, pour le compteur
+    /// « X/Y chapitres lus » de la bibliothèque. Sans effet si la série n'est
+    /// pas (ou plus) dans les favoris : il n'y a alors aucune ligne à mettre
+    /// à jour, et ouvrir une fiche ne doit pas fabriquer un favori.
+    pub fn note_chapters_total(
+        &self,
+        source: &str,
+        manga_url: &str,
+        total: i64,
+    ) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "base verrouillée".to_string())?;
+        conn.execute(
+            "UPDATE favorites SET chapters_total = ?3
+             WHERE source = ?1 AND manga_url = ?2",
+            params![source, manga_url, total.max(0)],
+        )
+        .map_err(|e| format!("total des chapitres : {e}"))?;
+        Ok(())
     }
 
     // ---------- Catégories de favoris ----------
@@ -1881,6 +2030,92 @@ mod tests {
                 .as_deref(),
             Some("ADULT")
         );
+        nettoyer(&path);
+    }
+
+    #[test]
+    fn chapitres_lus_marques_et_comptes_dans_les_favoris() {
+        let (s, path) = store_vierge();
+        s.set_favorite("SRC", "/m/1", "Série", None, Some("SAFE"), true)
+            .unwrap();
+        // Avant tout chargement de fiche, le total est inconnu.
+        let f = &s.list_favorites(false).unwrap()[0];
+        assert_eq!((f.chapters_total, f.chapters_read), (0, 0));
+        // `note_chapters_total` sans favori ne fabrique pas de ligne.
+        s.note_chapters_total("SRC", "/m/inconnu", 10).unwrap();
+        assert_eq!(s.list_favorites(false).unwrap().len(), 1);
+
+        s.note_chapters_total("SRC", "/m/1", 3).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/1", true).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/2", true).unwrap();
+        let f = &s.list_favorites(false).unwrap()[0];
+        assert_eq!((f.chapters_total, f.chapters_read), (3, 2));
+        let lus = s.list_read_chapters("SRC", "/m/1").unwrap();
+        assert_eq!(lus.len(), 2);
+        assert!(lus.contains(&"/c/1".to_string()) && lus.contains(&"/c/2".to_string()));
+
+        // Marquer deux fois ne duplique pas.
+        s.set_chapter_read("SRC", "/m/1", "/c/1", true).unwrap();
+        assert_eq!(
+            s.list_favorites(false).unwrap()[0].chapters_read,
+            2,
+            "le marquage doit être idempotent"
+        );
+
+        // Démarquer un chapitre.
+        s.set_chapter_read("SRC", "/m/1", "/c/2", false).unwrap();
+        assert_eq!(s.list_favorites(false).unwrap()[0].chapters_read, 1);
+
+        // Marquage en lot.
+        let urls = vec!["/c/1".to_string(), "/c/2".to_string(), "/c/3".to_string()];
+        s.mark_chapters_read("SRC", "/m/1", &urls, true).unwrap();
+        assert_eq!(s.list_favorites(false).unwrap()[0].chapters_read, 3);
+        s.mark_chapters_read("SRC", "/m/1", &urls, false).unwrap();
+        assert_eq!(s.list_favorites(false).unwrap()[0].chapters_read, 0);
+        assert!(s.list_read_chapters("SRC", "/m/1").unwrap().is_empty());
+
+        // Un chapitre retiré de la source ne fait pas dépasser le total.
+        s.set_chapter_read("SRC", "/m/1", "/c/1", true).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/2", true).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/3", true).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/4", true).unwrap();
+        let f = &s.list_favorites(false).unwrap()[0];
+        assert_eq!(
+            (f.chapters_total, f.chapters_read),
+            (3, 3),
+            "le compteur ne doit pas annoncer 4 lus sur 3 chapitres"
+        );
+        nettoyer(&path);
+    }
+
+    #[test]
+    fn migration_v13_cree_chapter_reads_et_le_total() {
+        let (s, path) = store_vierge();
+        s.set_favorite("SRC", "/m/1", "Avant v13", None, Some("SAFE"), true)
+            .unwrap();
+        // Simule une base estampillée v12 : sans la table ni la colonne.
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch("DROP TABLE IF EXISTS chapter_reads")
+                .unwrap();
+            conn.execute_batch("ALTER TABLE favorites DROP COLUMN chapters_total")
+                .unwrap();
+            conn.execute_batch("PRAGMA user_version = 12").unwrap();
+        }
+        s.migrate().unwrap();
+        assert_eq!(s.version().unwrap(), SCHEMA_VERSION);
+        let list = s.list_favorites(false).unwrap();
+        assert_eq!(list.len(), 1, "les favoris survivent à la migration");
+        assert_eq!(
+            (list[0].chapters_total, list[0].chapters_read),
+            (0, 0),
+            "une base migrée part avec un total inconnu"
+        );
+        // La table et la colonne sont utilisables.
+        s.note_chapters_total("SRC", "/m/1", 5).unwrap();
+        s.set_chapter_read("SRC", "/m/1", "/c/1", true).unwrap();
+        let f = &s.list_favorites(false).unwrap()[0];
+        assert_eq!((f.chapters_total, f.chapters_read), (5, 1));
         nettoyer(&path);
     }
 

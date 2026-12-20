@@ -137,6 +137,10 @@ pub struct Reglages {
     /// Coupe toute requête. 3.5 expose ce réglage dans l'interface ; il est lu
     /// ici parce que l'arrêt doit être possible **sans** elle.
     pub actif: bool,
+    /// Télécharge automatiquement les nouveaux chapitres des favoris détectés
+    /// par la veille. Défaut `false` : une veille qui télécharge sans qu'on
+    /// l'ait demandé serait une surprise coûteuse (disque, réseau, source).
+    pub auto_download: bool,
 }
 
 impl Default for Reglages {
@@ -147,6 +151,7 @@ impl Default for Reglages {
             max_par_passe: MAX_PAR_PASSE_PAR_DEFAUT,
             max_sources_par_passe: MAX_SOURCES_PAR_PASSE_PAR_DEFAUT,
             actif: true,
+            auto_download: false,
         }
     }
 }
@@ -184,6 +189,7 @@ impl Reglages {
             max_par_passe,
             max_sources_par_passe: MAX_SOURCES_PAR_PASSE_PAR_DEFAUT,
             actif: true,
+            auto_download: false,
         }
     }
 }
@@ -824,6 +830,12 @@ pub trait Annonce: Send + Sync + 'static {
 /// remettre un message vide est un gaspillage, pas une veille.
 pub struct AnnonceTauri {
     app: AppHandle,
+    /// Relu à chaque annonce : la case « télécharger automatiquement » peut
+    /// changer à chaud, et `demarrer` ne lit les réglages qu'une fois.
+    store: Arc<Store>,
+    /// Le même superviseur que l'interface : le téléchargement passe par le
+    /// moteur, jamais directement au réseau.
+    sup: Arc<crate::supervisor::Supervisor>,
 }
 
 impl Annonce for AnnonceTauri {
@@ -834,7 +846,47 @@ impl Annonce for AnnonceTauri {
         if let Err(e) = self.app.emit("maj://nouveaux-chapitres", resultat) {
             tracing::warn!("annonce des nouveautés impossible : {e}");
         }
+        // Réglage relu ici, pas au démarrage : la case peut changer à chaud.
+        let chapitres = chapitres_a_telecharger(resultat, reglages(&self.store).auto_download);
+        // En tâche de fond : la boucle du planificateur ne doit jamais attendre
+        // un téléchargement (un chapitre prend des minutes). Le verrou de
+        // `download` y applique les mêmes limites que la commande.
+        crate::download::auto_telecharger(self.app.clone(), self.sup.clone(), chapitres);
     }
+}
+
+/// Chapitres à télécharger automatiquement pour une passe annoncée.
+///
+/// Séparé de [`AnnonceTauri`] pour être testable sans application Tauri : la
+/// décision (case cochée, chapitres réellement rapportés) est la partie qui
+/// peut mentir. `Nouveaute.total` porte le vrai compte, mais seuls les
+/// chapitres présents dans `chapitres` sont connus par leur URL : on ne
+/// télécharge donc que ceux-là (la troncature de [`MAX_NOVEAUX_RAPPORTES`]).
+fn chapitres_a_telecharger(
+    resultat: &ResultatPasse,
+    active: bool,
+) -> Vec<crate::download::ChapitreAAuto> {
+    if !active {
+        return Vec::new();
+    }
+    resultat
+        .nouveaux
+        .iter()
+        .flat_map(|n| {
+            let source = n.source.clone();
+            let manga_url = n.manga_url.clone();
+            let manga_title = n.titre.clone();
+            n.chapitres
+                .iter()
+                .map(move |c| crate::download::ChapitreAAuto {
+                    source: source.clone(),
+                    manga_url: manga_url.clone(),
+                    manga_title: manga_title.clone(),
+                    chapter_url: c.url.clone(),
+                    chapter_title: c.titre.clone(),
+                })
+        })
+        .collect()
 }
 
 // =========================================================================
@@ -853,6 +905,8 @@ pub struct ReglagesVue {
     pub max_par_passe: usize,
     pub max_sources_par_passe: usize,
     pub actif: bool,
+    /// Télécharge les nouveaux chapitres des favoris à leur détection.
+    pub auto_download: bool,
     /// Bornes affichées, pour que l'interface n'invente pas ses propres minimums
     /// et ne propose pas une valeur que le moteur corrigerait en silence.
     ///
@@ -878,6 +932,7 @@ impl ReglagesVue {
             max_par_passe: r.max_par_passe,
             max_sources_par_passe: r.max_sources_par_passe,
             actif: r.actif,
+            auto_download: r.auto_download,
             periode_min_s: PERIODE_MIN.as_secs(),
             delai_source_min_s: DELAI_SOURCE_MIN.as_secs(),
             max_par_passe_max: MAX_PAR_PASSE,
@@ -926,6 +981,7 @@ pub fn set_reglages_planificateur(
     max_par_passe: Option<usize>,
     max_sources_par_passe: Option<usize>,
     actif: Option<bool>,
+    auto_download: Option<bool>,
 ) -> Result<ReglagesVue, String> {
     let mut r = reglages(&store);
     if let Some(v) = periode_s {
@@ -942,6 +998,9 @@ pub fn set_reglages_planificateur(
     }
     if let Some(v) = actif {
         r.actif = v;
+    }
+    if let Some(v) = auto_download {
+        r.auto_download = v;
     }
     let r = r.bornes();
     let json = serde_json::to_string(&r).map_err(|e| format!("réglages illisibles : {e}"))?;
@@ -1033,7 +1092,13 @@ pub async fn boucle_tache(
 ///
 /// Lit les réglages **une fois** pour la période (le reste est relu à chaque
 /// passe) et rend la main quand `arret` est levé.
-pub async fn demarrer(motor: Arc<dyn Motor>, store: Arc<Store>, app: AppHandle, arret: Arret) {
+pub async fn demarrer(
+    motor: Arc<dyn Motor>,
+    store: Arc<Store>,
+    app: AppHandle,
+    sup: Arc<crate::supervisor::Supervisor>,
+    arret: Arret,
+) {
     let r = reglages(&store);
     let periode = r.periode();
     tracing::info!(
@@ -1045,8 +1110,8 @@ pub async fn demarrer(motor: Arc<dyn Motor>, store: Arc<Store>, app: AppHandle, 
     boucle_tache(
         motor,
         Arc::new(HorlogeSysteme),
-        store,
-        Arc::new(AnnonceTauri { app }),
+        store.clone(),
+        Arc::new(AnnonceTauri { app, store, sup }),
         Arc::new(r),
         periode,
         arret,
@@ -1285,7 +1350,59 @@ mod tests {
             added_at: 1,
             category_id: None,
             category_color: None,
+            chapters_total: 0,
+            chapters_read: 0,
         }
+    }
+
+    // -------------------------------------------- Auto-téléchargement
+
+    /// La décision d'auto-télécharger ne dépend que de la case et des
+    /// chapitres **rapportés** : `total` peut être plus grand (troncature),
+    /// mais une URL inconnue ne peut pas être téléchargée.
+    #[test]
+    fn l_auto_telechargement_ne_prend_que_les_nouveautes_rapportees() {
+        let mut r = ResultatPasse::default();
+        assert!(
+            chapitres_a_telecharger(&r, true).is_empty(),
+            "aucune nouveauté : rien à télécharger"
+        );
+        r.nouveaux.push(Nouveaute {
+            source: "MANGADEX".into(),
+            manga_url: "m/1".into(),
+            titre: "Titre".into(),
+            chapitres: vec![
+                Chapitre {
+                    url: "/c/2".into(),
+                    titre: "Ch. 2".into(),
+                    numero: Some(2.0),
+                    depose_le: Some(2000),
+                },
+                Chapitre {
+                    url: "/c/1".into(),
+                    titre: "Ch. 1".into(),
+                    numero: Some(1.0),
+                    depose_le: Some(1000),
+                },
+            ],
+            total: 5,
+            tronque: true,
+        });
+        assert!(
+            chapitres_a_telecharger(&r, false).is_empty(),
+            "case décochée : la veille annonce, elle ne télécharge pas"
+        );
+        let liste = chapitres_a_telecharger(&r, true);
+        assert_eq!(
+            liste.len(),
+            2,
+            "seuls les chapitres rapportés sont téléchargés, pas `total`"
+        );
+        assert_eq!(liste[0].chapter_url, "/c/2");
+        assert_eq!(liste[0].chapter_title, "Ch. 2");
+        assert_eq!(liste[0].manga_title, "Titre");
+        assert_eq!(liste[0].source, "MANGADEX");
+        assert_eq!(liste[0].manga_url, "m/1");
     }
 
     // -------------------------------------------------- Détection de nouveautés
@@ -1754,6 +1871,7 @@ mod tests {
             max_par_passe: 2,
             max_sources_par_passe: 200,
             actif: true,
+            auto_download: false,
         };
 
         for tour in 0..3 {
@@ -1814,6 +1932,7 @@ mod tests {
             max_par_passe: 100,
             max_sources_par_passe: 2,
             actif: true,
+            auto_download: false,
         };
 
         let resultat = passe(&*moteur, &*horloge, &store, &mut etat, &r)
@@ -2016,6 +2135,7 @@ mod tests {
         courant: &mut Reglages,
         champs: &[(&str, Option<u64>)],
         actif: Option<bool>,
+        auto_download: Option<bool>,
     ) -> Reglages {
         for &(nom, v) in champs {
             match (nom, v) {
@@ -2029,6 +2149,9 @@ mod tests {
         }
         if let Some(a) = actif {
             courant.actif = a;
+        }
+        if let Some(a) = auto_download {
+            courant.auto_download = a;
         }
         let borne = courant.clone().bornes();
         store
@@ -2046,14 +2169,19 @@ mod tests {
             max_par_passe: 50,
             max_sources_par_passe: 8,
             actif: true,
+            auto_download: false,
         };
         store
             .set_setting(CLE_REGLAGES, &serde_json::to_string(&avant).unwrap())
             .expect("écriture initiale");
 
         // L'interface ne renvoie que `actif`.
-        let r = ecrire(&store, &mut reglages(&store), &[], Some(false));
+        let r = ecrire(&store, &mut reglages(&store), &[], Some(false), None);
         assert!(!r.actif, "le champ fourni doit être pris");
+        assert!(
+            !r.auto_download,
+            "une écriture partielle ne touche pas l'auto-téléchargement"
+        );
         assert_eq!(r.periode_s, 3600, "période inchangée");
         assert_eq!(r.delai_source_s, 25, "délai par source inchangé");
         assert_eq!(r.max_par_passe, 50, "plafond par passe inchangé");
@@ -2064,6 +2192,43 @@ mod tests {
         assert!(!relu.actif, "la base doit porter la nouvelle valeur");
         assert_eq!(relu.periode_s, 3600, "et les autres, toujours");
         assert_eq!(relu.max_par_passe, 50);
+    }
+
+    /// La case « télécharger automatiquement » suit le même chemin partiel que
+    /// les autres champs : elle s'écrit, se relit depuis la base, et une
+    /// écriture qui ne la mentionne pas la laisse en place.
+    #[test]
+    fn auto_telechargement_ecrit_et_relu() {
+        let store = Store::open_in_memory().expect("base");
+        assert!(
+            !reglages(&store).auto_download,
+            "désactivé par défaut : une veille ne télécharge pas sans demande"
+        );
+        let r = ecrire(&store, &mut reglages(&store), &[], None, Some(true));
+        assert!(r.auto_download);
+        assert!(
+            reglages(&store).auto_download,
+            "la base doit porter la valeur, pas seulement le calcul"
+        );
+        // Une seconde écriture partielle, d'un autre champ, ne l'éteint pas.
+        let r = ecrire(
+            &store,
+            &mut reglages(&store),
+            &[("periode_s", Some(7200))],
+            None,
+            None,
+        );
+        assert!(
+            r.auto_download,
+            "toujours actif après une écriture partielle"
+        );
+        // Et on peut l'éteindre.
+        let r = ecrire(&store, &mut reglages(&store), &[], None, Some(false));
+        assert!(!r.auto_download);
+        assert!(
+            r.actif,
+            "éteindre l'auto-téléchargement ne coupe pas la veille"
+        );
     }
 
     /// Une valeur absurde doit être bornée **au moment de l'écriture** : sinon la
@@ -2082,6 +2247,7 @@ mod tests {
                 ("max_sources_par_passe", Some(0)),
             ],
             Some(false),
+            None,
         );
         assert_eq!(
             r.periode_s,
@@ -2118,6 +2284,7 @@ mod tests {
             max_par_passe: 200,
             max_sources_par_passe: 20,
             actif: true,
+            auto_download: false,
         };
         let v = ReglagesVue::depuis(&r, 42);
         assert_eq!(v.max_par_passe_max, 5000, "maximum autorisé, pas la valeur");
@@ -2136,6 +2303,7 @@ mod tests {
             max_par_passe: usize::MAX,
             max_sources_par_passe: usize::MAX,
             actif: true,
+            auto_download: false,
         };
         let bornee = absurde.bornes();
         assert_eq!(bornee.max_par_passe, v.max_par_passe_max);

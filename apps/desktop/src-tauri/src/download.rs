@@ -11,7 +11,7 @@ use std::sync::Arc;
 use base64::Engine;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::cbz::CbzWriter;
 use super::supervisor::Supervisor;
@@ -117,7 +117,7 @@ fn fnv64(octets: &[u8]) -> u64 {
 pub fn downloads_root_par_defaut() -> PathBuf {
     #[cfg(test)]
     {
-        return racine_temporaire_des_tests().join("downloads");
+        racine_temporaire_des_tests().join("downloads")
     }
     #[cfg(not(test))]
     {
@@ -710,6 +710,67 @@ pub async fn download_chapter(
 /// clippy — le type n'est pas plus simple, il est seulement nommé.
 type PageTelechargee = Result<(usize, Vec<u8>, crate::image::ImageKind), String>;
 
+/// Un chapitre à télécharger hors commande (auto-téléchargement des nouveautés).
+#[derive(Clone, Debug)]
+pub struct ChapitreAAuto {
+    pub source: String,
+    pub manga_url: String,
+    pub manga_title: String,
+    pub chapter_url: String,
+    pub chapter_title: String,
+}
+
+/// Télécharge en tâche de fond les chapitres fournis, **un par un**.
+///
+/// Le verrou est celui de la commande : deux téléchargements au plus, un par
+/// source. Une file séquentielle est donc plus stricte que nécessaire, mais
+/// elle garantit la politesse envers les sources sans second mécanisme.
+/// Un échec est journalisé puis oublié : le chapitre suivant ne doit pas
+/// hériter de l'échec du précédent, et rien ici ne remonte à l'utilisateur
+/// (la file des téléchargements, elle, reste visible depuis l'interface).
+pub fn auto_telecharger(app: AppHandle, sup: Arc<Supervisor>, chapitres: Vec<ChapitreAAuto>) {
+    if chapitres.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let actifs = app.state::<DownloadState>().actifs.clone();
+        for c in chapitres {
+            // Source déjà occupée par un clic de l'utilisateur : on abandonne
+            // ce chapitre plutôt que de le faire attendre derrière lui.
+            let Ok(_verrou) = VerrouTelechargement::prendre(&actifs, &c.source) else {
+                tracing::info!(
+                    "auto-téléchargement ignoré (source occupée) : {}",
+                    c.chapter_url
+                );
+                continue;
+            };
+            let dir = chapter_dir(&downloads_root(), &c.source, &c.manga_title);
+            if let Some(deja) = chapitre_deja_present(&dir, &c.chapter_url).await {
+                tracing::info!("auto-téléchargement : déjà présent ({deja})");
+                continue;
+            }
+            match run_download(
+                &app,
+                &sup,
+                &c.source,
+                &c.manga_url,
+                &c.manga_title,
+                &c.chapter_url,
+                &c.chapter_title,
+                None,
+                0,
+            )
+            .await
+            {
+                Ok(f) => tracing::info!("auto-téléchargé : {f}"),
+                Err(e) => {
+                    tracing::warn!("auto-téléchargement échoué ({}): {e}", c.chapter_url);
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_download(
     app: &AppHandle,
@@ -737,46 +798,58 @@ async fn run_download(
         &mut noms_presents(&dir),
     ));
 
-    // 1. details + chapters en parallèle : details pour l'URL publique (challenge),
-    //    chapters pour peupler le cache que `pages` exige (source native). Les deux
-    //    sont indépendants, on les lance ensemble pour gagner un aller-retour.
-    let (details_res, _chapters_res) = tokio::join!(
-        sup.request_with_retry(
-            "details",
-            serde_json::json!({
-                "source": source,
-                "url": manga_url,
-                "mangaTitle": manga_title,
-            }),
-            FETCH_TIMEOUT,
-        ),
-        sup.request_with_retry(
-            "chapters",
-            serde_json::json!({
-                "source": source,
-                "mangaUrl": manga_url,
-                "mangaTitle": manga_title,
-            }),
-            FETCH_TIMEOUT,
-        ),
-    );
-    let details = details_res?;
-    // On ignore le résultat de chapters (seul le cache compte), mais on propage
-    // une erreur réseau.
-    _chapters_res?;
-    let _ = &details;
-
-    // URL à ouvrir si une vérification est nécessaire : la page du webtoon sur
-    // le site, que l'utilisateur voit et où il confirme lui-même (âge, captcha).
-    // Mesuré : HENTAIORIGINES répond 200 OK avec sa page de vérification d'âge,
-    // donc le moteur ne signale AUCUN challenge et rien ne s'ouvrait.
-    let page_publique = details
-        .get("result")
-        .and_then(|r| r.get("manga"))
-        .and_then(|m| m.get("publicUrl"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| manga_url.to_string());
+    // 1. Préparation avant `pages`.
+    //
+    //    Une source scriptée n'a besoin d'aucun préchauffage : `pages` de
+    //    `dispatchCustom` appelle directement `getPages(chapterUrl)`, sans
+    //    cache de détails à remplir. Et `details` n'y servirait qu'à l'URL du
+    //    challenge, au prix d'une exécution du script **par chapitre**.
+    //    Mesuré le 2026-12-19 (custom:sushiscan, Sawako) : ~2,5 s entre le
+    //    lancement du chapitre et la requête `pages`, entièrement dans ces
+    //    deux appels. Ils restent pour les sources natives, où `chapters`
+    //    peuple le cache que `pages` exige.
+    let page_publique = if source.starts_with("custom:") {
+        manga_url.to_string()
+    } else {
+        // details + chapters en parallèle : details pour l'URL publique
+        // (challenge), chapters pour peupler le cache que `pages` exige.
+        let (details_res, _chapters_res) = tokio::join!(
+            sup.request_with_retry(
+                "details",
+                serde_json::json!({
+                    "source": source,
+                    "url": manga_url,
+                    "mangaTitle": manga_title,
+                }),
+                FETCH_TIMEOUT,
+            ),
+            sup.request_with_retry(
+                "chapters",
+                serde_json::json!({
+                    "source": source,
+                    "mangaUrl": manga_url,
+                    "mangaTitle": manga_title,
+                }),
+                FETCH_TIMEOUT,
+            ),
+        );
+        let details = details_res?;
+        // On ignore le résultat de chapters (seul le cache compte), mais on propage
+        // une erreur réseau.
+        _chapters_res?;
+        // URL à ouvrir si une vérification est nécessaire : la page du webtoon
+        // sur le site, que l'utilisateur voit et où il confirme lui-même (âge,
+        // captcha). Mesuré : HENTAIORIGINES répond 200 OK avec sa page de
+        // vérification d'âge, donc le moteur ne signale AUCUN challenge et rien
+        // ne s'ouvrait.
+        details
+            .get("result")
+            .and_then(|r| r.get("manga"))
+            .and_then(|m| m.get("publicUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| manga_url.to_string())
+    };
 
     // Demande à l'utilisateur de passer la vérification, puis échoue
     // proprement : le chapitre reste absent, donc il sera retenté.

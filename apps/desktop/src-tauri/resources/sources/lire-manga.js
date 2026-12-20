@@ -109,7 +109,12 @@ var SOURCE = {
             if (!nom) continue;
             vus[slug] = true;
             var href = SOURCE.chemin(attrHref[1]);
-            resultats.push({ id: href, title: nom, coverUrl: "", url: href });
+            // Couverture de la carte : le seul <img> de l'ancre, avec sa classe
+            // `ts-post-image`, déjà en URL absolue (mesuré le 2026-12-19 sur
+            // https://www.lire-manga.com/manga/page/1/). Vide avant, donc la
+            // carte n'avait aucune vignette.
+            var imgSrc = (/<img[^>]*src="([^"]+)"/i.exec(m[4]) || [])[1] || "";
+            resultats.push({ id: href, title: nom, coverUrl: imgSrc, url: href });
         }
         return JSON.stringify(resultats);
     },

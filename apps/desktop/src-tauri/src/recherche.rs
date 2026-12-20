@@ -104,6 +104,28 @@ pub fn valider_requete(query: &str) -> Result<String, String> {
 /// le moteur route `search` vers le script exactement comme vers un parser
 /// natif (`Server.kt:804-811`). Les écarter aurait rendu les sources importées
 /// invisibles à la recherche globale.
+/// Restreint une liste aux sources nommées par l'interface (filtre de langue).
+///
+/// `None` = aucune restriction. La restriction **ne peut pas** ressusciter une
+/// source : elle s'applique après `sources_a_interroger`, donc une source
+/// désactivée reste exclue même si l'interface la nomme. Un nom inconnu est
+/// simplement ignoré, et une demande qui ne garde rien rend une liste vide
+/// (l'interface annonce alors 0 source interrogée, plutôt qu'un résultat qui
+/// contredirait le filtre choisi).
+pub fn restreindre_sources(sources: Vec<String>, demandees: Option<&[String]>) -> Vec<String> {
+    match demandees {
+        None => sources,
+        Some(demandees) => {
+            let garder: std::collections::HashSet<&str> =
+                demandees.iter().map(String::as_str).collect();
+            sources
+                .into_iter()
+                .filter(|s| garder.contains(s.as_str()))
+                .collect()
+        }
+    }
+}
+
 pub fn sources_a_interroger(sources: &[Value], desactivees: &[String]) -> Vec<String> {
     let ecartees: std::collections::HashSet<&str> =
         desactivees.iter().map(String::as_str).collect();
@@ -277,6 +299,9 @@ pub async fn recherche_globale(
     id: String,
     query: String,
     content_rating: Option<String>,
+    // Restriction de sources (filtre de langue de l'interface), appliquée
+    // après la liste blanche des sources actives.
+    sources_demandees: Option<Vec<String>>,
 ) -> Result<Resume, String> {
     let query = valider_requete(&query)?;
     let annulee = passe.demarrer();
@@ -287,13 +312,16 @@ pub async fn recherche_globale(
             .await?,
     )?;
     let desactivees = store.disabled_sources()?;
-    let sources = sources_a_interroger(
-        catalogue
-            .get("sources")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-        &desactivees,
+    let sources = restreindre_sources(
+        sources_a_interroger(
+            catalogue
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            &desactivees,
+        ),
+        sources_demandees.as_deref(),
     );
     let rating = requested_rating(content_rating.as_deref());
 
@@ -431,6 +459,25 @@ mod tests {
     fn une_entree_sans_nom_est_ignoree() {
         let liste = vec![json!({ "lang": "fr" }), source("OK")];
         assert_eq!(sources_a_interroger(&liste, &[]), vec!["OK".to_string()]);
+    }
+
+    // ---- Restriction de sources (filtre de langue) --------------------------
+
+    #[test]
+    fn la_restriction_ne_garde_que_les_sources_nommees() {
+        let bases = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        assert_eq!(restreindre_sources(bases.clone(), None), bases);
+        assert_eq!(
+            restreindre_sources(bases.clone(), Some(&["B".to_string()])),
+            vec!["B".to_string()]
+        );
+    }
+
+    #[test]
+    fn la_restriction_ne_ressuscite_pas_une_source_absente() {
+        // « Z » n'est pas dans la liste blanche : la nommer ne l'ajoute pas.
+        let bases = vec!["A".to_string()];
+        assert!(restreindre_sources(bases, Some(&["Z".to_string()])).is_empty());
     }
 
     // ---- PasseEnCours -------------------------------------------------------

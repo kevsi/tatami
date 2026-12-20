@@ -321,6 +321,71 @@ pub async fn set_favorite(
     })
 }
 
+/// URLs des chapitres marqués lus pour une série.
+#[tauri::command]
+pub async fn list_read_chapters(
+    store: State<'_, Arc<Store>>,
+    source: String,
+    manga_url: String,
+) -> Result<Vec<String>, String> {
+    requis(&source, &manga_url)?;
+    store.list_read_chapters(source.trim(), manga_url.trim())
+}
+
+/// Marque ou démarque un chapitre comme lu.
+#[tauri::command]
+pub async fn set_chapter_read(
+    store: State<'_, Arc<Store>>,
+    source: String,
+    manga_url: String,
+    chapter_url: String,
+    read: bool,
+) -> Result<(), String> {
+    requis(&source, &manga_url)?;
+    if vide(&chapter_url) {
+        return Err("PARSE_ERROR: chapter_url vide".to_string());
+    }
+    store.set_chapter_read(source.trim(), manga_url.trim(), chapter_url.trim(), read)
+}
+
+/// Marque ou démarque une liste de chapitres. Les URLs vides sont ignorées ;
+/// une liste vide n'est pas une erreur (rien à faire).
+#[tauri::command]
+pub async fn mark_chapters_read(
+    store: State<'_, Arc<Store>>,
+    source: String,
+    manga_url: String,
+    chapter_urls: Vec<String>,
+    read: bool,
+) -> Result<(), String> {
+    requis(&source, &manga_url)?;
+    let urls: Vec<String> = chapter_urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if urls.is_empty() {
+        return Ok(());
+    }
+    store.mark_chapters_read(source.trim(), manga_url.trim(), &urls, read)
+}
+
+/// Retient le nombre total de chapitres d'une série (compteur de la
+/// bibliothèque). Sans effet si la série n'est pas favorite.
+#[tauri::command]
+pub async fn note_chapters_total(
+    store: State<'_, Arc<Store>>,
+    source: String,
+    manga_url: String,
+    total: i64,
+) -> Result<(), String> {
+    requis(&source, &manga_url)?;
+    if total < 0 {
+        return Err("PARSE_ERROR: total négatif".to_string());
+    }
+    store.note_chapters_total(source.trim(), manga_url.trim(), total)
+}
+
 /// Enregistre la position de lecture. Appelée à chaque changement de chapitre
 /// ou de page, elle doit être bon marché : c'est un `INSERT ... ON CONFLICT`.
 #[tauri::command]

@@ -15,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.koitharu.kotatsu.parsers.MangaParser
 import org.koitharu.kotatsu.parsers.model.ContentRating
 import org.koitharu.kotatsu.parsers.model.Manga
 import org.koitharu.kotatsu.parsers.model.MangaChapter
@@ -445,6 +446,22 @@ internal fun requestedRatings(
         return setOf(stricte)
     }
     return setOf(wanted)
+}
+
+/**
+ * Télécharge une image **hors du verrou de source**, et la rejoue sous le
+ * verrou si les octets ne sont pas une image (débrouillage raté, interstitiel
+ * HTML servi en 200). Commun à `fetchImage` et `fetchCover` depuis la revue
+ * du 2026-12-19 : la couverture restait sous `pool.avec`, donc huit
+ * couvertures SUSHISCAN prenaient 3,09 s en sériel.
+ */
+internal suspend fun recupererImage(
+    pool: ParserPool,
+    source: ParserMangaSource,
+    charger: (MangaParser) -> Pair<ByteArray, String>,
+): Pair<ByteArray, String> {
+    val rapide = pool.horsVerrou(source, charger)
+    return if (estImageProbable(rapide.first)) rapide else pool.avec(source, charger)
 }
 
 /**
@@ -1584,16 +1601,27 @@ private suspend fun dispatchNatif(
                 .takeIf { it.startsWith("http://") || it.startsWith("https://") }
                 ?: throw ParamException("no cover known for $sourceName / $mangaUrl")
         }
-        // Dans `avec` pour la même raison que `fetchImage` : le parser fournit ses
+        // Dans `horsVerrou`, comme `fetchImage` (ADR 0019) : le parser fournit ses
         // en-têtes (certains sites refusent une couverture sans Referer) et
-        // débrouille la réponse. Le referer est calculé **dedans**, parce que
-        // seule la source connaît son domaine — même règle que pour une page de
-        // chapitre, mesurée le 2026-10-16.
-        val (bytes, contentType) = pool.avec(parseSource(context, sourceName)) { parser ->
-            val referer = cached?.publicUrl?.takeIf { it.startsWith("http") }
-                ?: p.optString("referer", "").takeIf { it.startsWith("http") }
-                ?: refererImage(parser.domain, coverUrl)
-            fetch_octets(context, coverUrl, referer)
+        // débrouille la réponse — c'est `ParserActif` sur le fil qui le fait, pas
+        // le `Mutex`. Mesuré le 2026-12-19 : huit couvertures SUSHISCAN servies
+        // une par une sous verrou prenaient 3,09 s (1,21 s pour LELSCANVF). La
+        // politesse reste tenue par `LIMITES_IMAGES` (6 images simultanées).
+        //
+        // Même garde de signature que `fetchImage` : des octets qui ne sont pas
+        // une image (interstitiel HTML servi en 200, débrouillage raté) sont
+        // redemandés sous le verrou ; une erreur HTTP, elle, n'est pas rejouée.
+        // Le referer est calculé **dedans**, parce que seule la source connaît
+        // son domaine — même règle que pour une page de chapitre, mesurée le
+        // 2026-10-16.
+        val refererFourni = cached?.publicUrl?.takeIf { it.startsWith("http") }
+            ?: p.optString("referer", "").takeIf { it.startsWith("http") }
+        val (bytes, contentType) = recupererImage(pool, parseSource(context, sourceName)) { parser ->
+            fetch_octets(
+                context,
+                coverUrl,
+                refererFourni ?: refererImage(parser.domain, coverUrl),
+            )
         }
         JSONObject()
             .put("data", Base64.getEncoder().encodeToString(bytes))
@@ -1633,7 +1661,7 @@ private suspend fun dispatchNatif(
         // rejouée : elle est réelle, et la rejouer doublerait les requêtes d'un
         // chapitre dont les pages manquent — mesuré sur `custom:mangadex-api`
         // (ch. 3 : 15 pages sur 15 en 404, sans corps).
-        val rapide = pool.horsVerrou(parseSource(context, sourceName)) { parser ->
+        val (bytes, contentType) = recupererImage(pool, parseSource(context, sourceName)) { parser ->
             // **Le referer est celui de la source, pas celui de l'image.** Le
             // chemin natif envoyait l'URL de l'image elle-même ; mesuré le
             // 2026-10-16, un CDN qui sert les chapitres depuis un autre domaine
@@ -1641,14 +1669,6 @@ private suspend fun dispatchNatif(
             // lisible. Voir `refererImage`.
             fetch_octets(context, imageUrl, refererImage(parser.domain, imageUrl))
         }
-        val (bytes, contentType) =
-            if (estImageProbable(rapide.first)) {
-                rapide
-            } else {
-                pool.avec(parseSource(context, sourceName)) { parser ->
-                    fetch_octets(context, imageUrl, refererImage(parser.domain, imageUrl))
-                }
-            }
         JSONObject()
             .put("data", Base64.getEncoder().encodeToString(bytes))
             .put("contentType", contentType)

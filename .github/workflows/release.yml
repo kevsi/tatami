@@ -217,13 +217,19 @@ jobs:
         env:
           DEPOT: ${{ github.repository }}
           MODE: ${{ inputs.mode || 'test' }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $endpoint = if ($env:MODE -eq 'production') {
             "https://github.com/$env:DEPOT/releases/latest/download/latest.json"
           } else {
             "https://github.com/$env:DEPOT/releases/download/canal-rc/latest.json"
           }
+          $stable = $env:VERSION -notmatch '-'
           $overlay = [ordered]@{
+            bundle = [ordered]@{
+              targets = $(if ($stable) { @("nsis", "msi") } else { @("nsis") })
+              createUpdaterArtifacts = $true
+            }
             plugins = [ordered]@{
               updater = [ordered]@{
                 endpoints = @($endpoint)

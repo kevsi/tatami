@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ajouterSansDoublons,
   assemblerDecouverte,
   lireSourcesAccueil,
   melanger,
@@ -8,6 +9,7 @@ import {
   repartirTaillesCartes,
   selectionALaUne,
   sourcesDeLAcueil,
+  sourcesPreferees,
 } from "./accueil-decouverte.ts";
 
 /** Générateur déterministe : la suite est fixée par le test. */
@@ -37,6 +39,27 @@ test("sans sélection, le tirage porte sur toutes les sources disponibles", () =
   // — j = i+1 à chaque tirage — donc ['A','B'] ; avec 0 constant, j = 0 et les
   // premières cartes tournent — ['B','C']. L'assertion attendu est celui du
   // comportement réel, pas celui d'un modèle de tête.)
+  assert.deepEqual(sourcesDeLAcueil(null, sources, 2, () => 0), ["B", "C"]);
+});
+
+test("les sources préférées passent en tête, bornées à deux", () => {
+  const preferees = sourcesPreferees(
+    [{ source: "C" }, { source: "A" }],
+    [{ source: "B" }, { source: "A" }, { source: "A" }],
+  );
+  // A = 2 (favori) + 2 (deux lectures) = 4 ; C = 2 ; B = 1.
+  assert.deepEqual(preferees, ["A", "C", "B"]);
+  const choisies = sourcesDeLAcueil(null, sources, 4, () => 0.99, preferees);
+  assert.deepEqual(choisies.slice(0, 2), ["A", "C"]);
+  assert.equal(choisies.length, 4);
+});
+
+test("une préférée hors du vivier est ignorée", () => {
+  const choisies = sourcesDeLAcueil(["A"], sources, 2, () => 0, ["Z"]);
+  assert.deepEqual(choisies, ["A"]);
+});
+
+test("sans préférence, le tirage est celui d'avant", () => {
   assert.deepEqual(sourcesDeLAcueil(null, sources, 2, () => 0), ["B", "C"]);
 });
 
@@ -78,6 +101,27 @@ test("assemblerDecouverte retire les doublons par clé et borne le résultat", (
 test("assemblerDecouverte accepte des listes vides", () => {
   assert.deepEqual(assemblerDecouverte([], (x: string) => x), []);
   assert.deepEqual(assemblerDecouverte([[], []], (x: string) => x), []);
+});
+
+test("ajouterSansDoublons garde l'ordre existant et ajoute les inédits", () => {
+  const existants = [{ id: "a" }, { id: "b" }];
+  const nouveaux = [{ id: "b" }, { id: "c" }, { id: "c" }, { id: "d" }];
+  const res = ajouterSansDoublons(existants, nouveaux, (x) => x.id, 10);
+  assert.deepEqual(res.map((x) => x.id), ["a", "b", "c", "d"]);
+});
+
+test("ajouterSansDoublons borne le total sans tronquer les existants", () => {
+  const existants = [{ id: "a" }, { id: "b" }];
+  const nouveaux = [{ id: "c" }, { id: "d" }];
+  assert.deepEqual(
+    ajouterSansDoublons(existants, nouveaux, (x) => x.id, 3).map((x) => x.id),
+    ["a", "b", "c"],
+  );
+  assert.deepEqual(
+    ajouterSansDoublons(existants, nouveaux, (x) => x.id, 1).map((x) => x.id),
+    ["a"],
+  );
+  assert.deepEqual(ajouterSansDoublons(existants, nouveaux, (x) => x.id, 0), []);
 });
 
 test("selectionALaUne prend les premières cartes dans la limite", () => {

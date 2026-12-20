@@ -16,9 +16,17 @@
 import { Fragment, type CSSProperties, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { hauteurRendueMesuree } from '../lib/bande-hauteurs';
 import { admettreUne } from '../lib/quota-pages';
-import { RAIL_PAS, RAIL_TUILE_H, ZOOM_MAX } from './lecteur-constantes';
+import {
+  RAIL_COLONNES,
+  RAIL_LARGEUR,
+  RAIL_PAS,
+  RAIL_PAS_H,
+  RAIL_TUILE_H,
+  RAIL_TUILE_L,
+  ZOOM_MAX,
+} from './lecteur-constantes';
 import type { I18n } from './i18n';
-import type { Page } from './lecteur-types';
+import type { Chapter, Page } from './lecteur-types';
 
 export type LecteurBandeProps = {
   /** Pages du chapitre ouvert, déjà triées. */
@@ -56,6 +64,12 @@ export type LecteurBandeProps = {
   scrollToPage: (index: number) => void;
   onScrollBande: () => void;
   onScrollRail: () => void;
+  /** Chapitre suivant de la série, `null` au dernier : la fin de bande propose
+   *  de continuer sans remonter au dock. */
+  chapitreSuivant: Chapter | null;
+  ouvrirChapitre: (c: Chapter) => void;
+  chapterLabel: (c: Chapter) => string;
+  readerLoading: boolean;
   t: I18n['t'];
 };
 
@@ -89,6 +103,10 @@ export function LecteurBande({
   scrollToPage,
   onScrollBande,
   onScrollRail,
+  chapitreSuivant,
+  ouvrirChapitre,
+  chapterLabel,
+  readerLoading,
   t,
 }: LecteurBandeProps) {
   return (
@@ -282,6 +300,24 @@ export function LecteurBande({
             );
           })}
         </div>
+        {/* Fin de bande : continuer sans remonter au dock. Le bouton suit la
+            même borne que la flèche « » » du dock et le raccourci N. Une page
+            qui ne charge pas ne bloque pas ce bouton : il est après tout. */}
+        <div className="fin-bande">
+          {chapitreSuivant ? (
+            <button
+              className="btn btn-primary"
+              disabled={readerLoading}
+              onClick={() => ouvrirChapitre(chapitreSuivant)}
+            >
+              {t('lecteur.chapitre.suivant.nom', {
+                chapitre: chapterLabel(chapitreSuivant),
+              })}
+            </button>
+          ) : (
+            <span className="muted">{t('lecteur.chapitre.fin')}</span>
+          )}
+        </div>
       </div>
       {railOuvert && pages.length > 1 && (
         /* Tuiles **virtualisées** par la fenêtre du rail (même mécanisme
@@ -299,10 +335,13 @@ export function LecteurBande({
           ref={railRef}
           onScroll={onScrollRail}
           aria-label={t('lecteur.rail')}
+          // La largeur du panneau se déduit des constantes du rail (4 colonnes),
+          // pour que le CSS et le calcul de fenêtre ne divergent jamais.
+          style={{ width: RAIL_LARGEUR }}
         >
           <div
             className="rail-inner"
-            style={{ height: `${pages.length * RAIL_PAS}px` }}
+            style={{ height: `${Math.ceil(pages.length / RAIL_COLONNES) * RAIL_PAS}px` }}
           >
             {railFenetre.map((i) => {
               const pr = pages[i];
@@ -315,7 +354,11 @@ export function LecteurBande({
                   type="button"
                   className={`rail-tuile${active ? ' active' : ''}${indisponible ? ' indisponible' : ''}`}
                   style={{
-                    top: i * RAIL_PAS,
+                    // Rangées de 4 : la ligne donne le pas vertical, la
+                    // colonne le pas horizontal.
+                    top: Math.floor(i / RAIL_COLONNES) * RAIL_PAS,
+                    left: (i % RAIL_COLONNES) * RAIL_PAS_H,
+                    width: RAIL_TUILE_L,
                     height: RAIL_TUILE_H,
                   }}
                   onClick={() => scrollToPage(i)}

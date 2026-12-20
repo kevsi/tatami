@@ -10,6 +10,19 @@
 // ni `tsc` ne signale quoi que ce soit. Un `invoke<Type>` est une **affirmation** :
 // rien ne la vérifie, donc il faut une porte.
 //
+// ## Deuxième contrat, vérifié depuis le 2026-12-19 : les NOMS D'ARGUMENTS
+//
+// Mesuré ce jour-là : le filtre de langue de la recherche globale envoyait
+// `sources: [...]` alors que la commande Rust attend `sources_demandees`. Tauri
+// ignore **silencieusement** une clé qui ne correspond à aucun paramètre : la
+// recherche interrogeait toutes les sources (272 mesurées, 120 s) pendant que
+// l'utilisateur voyait des résultats d'autres sources que celles filtrées.
+// Aucun compilateur ne relie les deux fichiers, donc la porte le fait : chaque
+// clé d'un `invoke('commande', { … })` doit être le camelCase d'un paramètre de
+// la commande (les paramètres injectés par Tauri — `State`, `AppHandle`… — ne
+// voyagent pas depuis l'interface). Le sens inverse (un paramètre Rust non
+// fourni) n'est **pas** signalé : la plupart sont des `Option` omis à dessein.
+//
 // Chaque paire (type TS ↔ struct Rust) est déclarée ici, avec son fichier. C'est
 // une liste explicite plutôt qu'une heuristique : une règle automatique sur
 // « tous les `invoke<T>` » ne saurait pas distinguer un type de charge utile
@@ -202,6 +215,208 @@ function champsSchema(protocole, def) {
   return Object.keys(noeud.properties);
 }
 
+// ---------------------------------------------------------------------------
+// Noms d'arguments des `invoke` : chaque clé doit exister côté Rust.
+// ---------------------------------------------------------------------------
+
+/** Le front, fichier par fichier (pour que les messages citent le bon). */
+function fichiersFront() {
+  const ordre = ['page.tsx'];
+  const autres = readdirSync(APP)
+    .filter((f) => /\.tsx?$/.test(f) && f !== 'page.tsx')
+    .sort();
+  return [...ordre, ...autres].map((f) => ({
+    nom: f,
+    source: readFileSync(join(APP, f), 'utf8'),
+  }));
+}
+
+/** Remplace les commentaires par des espaces **sans déplacer aucune ligne**.
+ *
+ *  Même règle que `check-styles` : une porte qui accuse la mauvaise ligne est
+ *  une porte qu'on finit par ignorer. Les chaînes sont respectées, donc le
+ *  `//` de `'tatami://…'` n'ouvre pas un commentaire.
+ */
+function sansCommentaires(src) {
+  const sortie = src.split('');
+  let etat = 'code';
+  for (let i = 0; i < src.length; i += 1) {
+    const c = src[i];
+    const suivant = src[i + 1];
+    if (etat === 'code') {
+      if (c === '/' && suivant === '/') {
+        etat = 'ligne';
+        sortie[i] = ' ';
+      } else if (c === '/' && suivant === '*') {
+        etat = 'bloc';
+        sortie[i] = ' ';
+      } else if (c === "'" || c === '"' || c === '`') {
+        etat = c;
+      }
+    } else if (etat === 'ligne') {
+      if (c === '\n') etat = 'code';
+      else sortie[i] = ' ';
+    } else if (etat === 'bloc') {
+      if (c === '*' && suivant === '/') {
+        sortie[i] = ' ';
+        sortie[i + 1] = ' ';
+        i += 1;
+        etat = 'code';
+      } else if (c !== '\n') {
+        sortie[i] = ' ';
+      }
+    } else if (c === '\\') {
+      i += 1;
+    } else if (c === etat) {
+      etat = 'code';
+    }
+  }
+  return sortie.join('');
+}
+
+/** Texte entre l'ouvrant `depart` et son fermant équilibré (`()`, `[]`, `{}`). */
+function lireEquilibre(src, depart) {
+  const fermants = { '(': ')', '[': ']', '{': '}' };
+  const pile = [];
+  let etat = 'code';
+  for (let i = depart; i < src.length; i += 1) {
+    const c = src[i];
+    if (etat === 'code') {
+      if (c === "'" || c === '"' || c === '`') {
+        etat = c;
+      } else if (fermants[c]) {
+        pile.push(fermants[c]);
+      } else if (c === ')' || c === ']' || c === '}') {
+        if (pile[pile.length - 1] === c) pile.pop();
+        if (pile.length === 0) return src.slice(depart + 1, i);
+      }
+    } else if (c === '\\') {
+      i += 1;
+    } else if (c === etat) {
+      etat = 'code';
+    }
+  }
+  return null;
+}
+
+/** Découpe sur les virgules de premier niveau, chaînes respectées. */
+function entrees(corps) {
+  const sortie = [];
+  let debut = 0;
+  let niveau = 0;
+  let etat = 'code';
+  for (let i = 0; i < corps.length; i += 1) {
+    const c = corps[i];
+    if (etat === 'code') {
+      if (c === "'" || c === '"' || c === '`') etat = c;
+      else if (c === '(' || c === '[' || c === '{') niveau += 1;
+      else if (c === ')' || c === ']' || c === '}') niveau -= 1;
+      else if (c === ',' && niveau === 0) {
+        sortie.push(corps.slice(debut, i));
+        debut = i + 1;
+      }
+    } else if (c === '\\') {
+      i += 1;
+    } else if (c === etat) {
+      etat = 'code';
+    }
+  }
+  sortie.push(corps.slice(debut));
+  return sortie;
+}
+
+/** Appels `invoke('nom', { clé: … })` d'un fichier, avec leur ligne. */
+function appelsInvoke(nomFichier, source) {
+  const propre = sansCommentaires(source);
+  const appels = [];
+  const re = /\binvoke\s*(?:<[^<>()]*>)?\s*\(\s*(['"])([\w:|-]+)\1\s*,\s*\{/g;
+  for (const m of propre.matchAll(re)) {
+    const ouvrante = m.index + m[0].length - 1;
+    const corps = lireEquilibre(propre, ouvrante);
+    if (corps === null) continue;
+    const cles = entrees(corps)
+      .map((e) => e.trim())
+      .filter((e) => e && !e.startsWith('...'))
+      .map((e) => {
+        // `clé: valeur` ou notation abrégée `clé`.
+        const c = /^([A-Za-z_$][\w$]*)\s*(?::|$)/.exec(e);
+        return c ? c[1] : null;
+      })
+      .filter(Boolean);
+    appels.push({
+      fichier: nomFichier,
+      commande: m[2],
+      ligne: propre.slice(0, m.index).split('\n').length,
+      cles,
+    });
+  }
+  return appels;
+}
+
+/** Types de paramètres que Tauri injecte lui-même : ils ne viennent jamais
+ *  de l'interface, donc l'interface n'a pas à les nommer. */
+const PARAMS_INJECTES = ['State<', 'AppHandle', 'Window', 'WebviewWindow', 'Webview', 'App<'];
+
+/** Paramètres reçus depuis l'interface, en camelCase, par commande Rust. */
+function commandesRust() {
+  const commandes = new Map();
+  for (const f of readdirSync(SRC_TAURI).filter((x) => x.endsWith('.rs'))) {
+    const src = readFileSync(join(SRC_TAURI, f), 'utf8');
+    // `[^\]]*` couvre `#[tauri::command(rename_all = …)]` ; les attributs
+    // intercalés (`#[allow(clippy::too_many_arguments)]`) sont sautés aussi.
+    const re = /#\[tauri::command[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:async\s+)?fn\s+([a-z0-9_]+)\s*\(/g;
+    for (const m of src.matchAll(re)) {
+      const ouvrante = m.index + m[0].length - 1;
+      // Équilibrage des seules parenthèses : l'apostrophe d'une durée de vie
+      // (`State<'_, …>`) n'ouvre pas de chaîne en Rust, contrairement au JS.
+      let niveau = 0;
+      let fin = -1;
+      for (let i = ouvrante; i < src.length; i += 1) {
+        if (src[i] === '(') niveau += 1;
+        else if (src[i] === ')') {
+          niveau -= 1;
+          if (niveau === 0) {
+            fin = i;
+            break;
+          }
+        }
+      }
+      if (fin < 0) continue;
+      const params = new Set();
+      for (const brut of decouperParams(src.slice(ouvrante + 1, fin))) {
+        const p = brut.trim();
+        const deuxPoints = p.indexOf(':');
+        if (deuxPoints < 0) continue;
+        const nom = p.slice(0, deuxPoints).trim().split(/\s+/).pop();
+        const type = p.slice(deuxPoints + 1).trim();
+        if (PARAMS_INJECTES.some((x) => type.startsWith(x))) continue;
+        params.add(versCamel(nom));
+      }
+      commandes.set(m[1], params);
+    }
+  }
+  return commandes;
+}
+
+/** Paramètres d'une signature Rust, découpés sur les virgules de premier
+ *  niveau (une virgule dans `HashMap<K, V>` ou `Option<(A, B)>` n'en est pas). */
+function decouperParams(corps) {
+  const sortie = [];
+  let debut = 0;
+  let niveau = 0;
+  for (let i = 0; i < corps.length; i += 1) {
+    const c = corps[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') niveau += 1;
+    else if (c === ')' || c === ']' || c === '}' || c === '>') niveau -= 1;
+    else if (c === ',' && niveau === 0) {
+      sortie.push(corps.slice(debut, i));
+      debut = i + 1;
+    }
+  }
+  sortie.push(corps.slice(debut));
+  return sortie;
+}
+
 const sourceTs = lireFront();
 const echecs = [];
 
@@ -277,6 +492,30 @@ for (const [typeTs, def] of TYPES_SCHEMA) {
   }
 }
 
+// ---- Noms d'arguments des `invoke` ----
+// Sens unique (clé JS sans paramètre Rust) : c'est la faute qui passe en
+// silence, Tauri ignorant la clé. Un paramètre Rust non fourni n'est pas
+// signalé, la plupart étant des `Option` omis à dessein.
+const commandes = commandesRust();
+let appelsVerifies = 0;
+for (const { nom, source } of fichiersFront()) {
+  for (const appel of appelsInvoke(nom, source)) {
+    const params = commandes.get(appel.commande);
+    // Commande d'un plugin (`plugin:…|…`) ou définie hors de `src/` : rien à
+    // comparer, et l'ignorer vaut mieux qu'une fausse accusation.
+    if (!params) continue;
+    appelsVerifies += 1;
+    for (const cle of appel.cles) {
+      if (params.has(cle)) continue;
+      echecs.push(
+        `  ${appel.fichier}:${appel.ligne} : invoke('${appel.commande}') envoie « ${cle} », ` +
+          `qu'aucun paramètre de la commande ne reçoit ` +
+          `(paramètres : ${[...params].sort().join(', ') || 'aucun'})`,
+      );
+    }
+  }
+}
+
 if (echecs.length > 0) {
   console.error('ECHEC types IPC : le TypeScript ne nomme pas les champs que le cœur envoie.');
   echecs.forEach((l) => console.error(l));
@@ -284,3 +523,4 @@ if (echecs.length > 0) {
 }
 
 PAIRES.forEach(([a, b, c]) => console.log(`  ${a} ↔ ${b} (${c}) : concordance verifiee`));
+console.log(`  arguments des invoke : ${appelsVerifies} appel(s) verifie(s)`);

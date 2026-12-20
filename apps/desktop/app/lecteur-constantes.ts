@@ -22,6 +22,18 @@ export const RAIL_TUILE_H = 80;
 export const RAIL_ECART = 8;
 export const RAIL_PAS = RAIL_TUILE_H + RAIL_ECART;
 
+/** Colonnes du rail (demandé le 2026-12-19 : « rangées de 4 », en flottant).
+ *
+ *  Le rail était une colonne unique de 78 px ; il est maintenant un panneau
+ *  flottant de 4 colonnes par-dessus la lecture. Toute la géométrie reste ici :
+ *  la largeur d'une tuile, le pas horizontal et la largeur du panneau se
+ *  déduisent du même jeu de constantes, donc la fenêtre virtualisée et le CSS
+ *  ne peuvent pas diverger. */
+export const RAIL_COLONNES = 4;
+export const RAIL_TUILE_L = 72;
+export const RAIL_PAS_H = RAIL_TUILE_L + RAIL_ECART;
+export const RAIL_LARGEUR = RAIL_COLONNES * RAIL_TUILE_L + (RAIL_COLONNES - 1) * RAIL_ECART;
+
 /** Bornes du zoom de lecture, en pourcentage.
  *
  *  Constantes nommées parce que le `200` était écrit en dur à **trois**

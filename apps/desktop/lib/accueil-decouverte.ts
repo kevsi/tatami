@@ -47,25 +47,60 @@ export function melanger<T>(
 }
 
 /**
+ * Sources préférées de l'utilisateur, déduites de sa bibliothèque : un favori
+ * pèse plus qu'une simple lecture, et l'ordre est stable (score, puis nom) pour
+ * que deux appels sur les mêmes données rendent la même liste.
+ */
+export function sourcesPreferees(
+  favoris: readonly { source: string }[],
+  historique: readonly { source: string }[],
+): string[] {
+  const score = new Map<string, number>();
+  for (const f of favoris) score.set(f.source, (score.get(f.source) ?? 0) + 2);
+  for (const h of historique) score.set(h.source, (score.get(h.source) ?? 0) + 1);
+  return [...score.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([nom]) => nom);
+}
+
+/** Places réservées aux sources préférées dans un tirage de `max`. */
+export const ACCUEIL_PREFEREES_MAX = 2;
+
+/**
  * Sources effectivement interrogées par l'accueil.
  *
  * `configurees === null` signifie « aucune sélection enregistrée » : le tirage
  * porte sur toutes les sources disponibles. Une sélection explicite ne garde
  * que les noms encore connus du moteur, puis un tirage borné évite d'ouvrir
  * une requête vers des dizaines de sites au démarrage.
+ *
+ * `preferees` (facultatif) personnalise le tirage : jusqu'à
+ * `ACCUEIL_PREFEREES_MAX` sources que l'utilisateur lit déjà passent en tête,
+ * le reste reste aléatoire pour garder la découverte. Une préférée absente du
+ * vivier (désactivée, non configurée) est ignorée.
  */
 export function sourcesDeLAcueil(
   configurees: readonly string[] | null,
   disponibles: readonly { name: string }[],
   max: number = ACCUEIL_SOURCES_MAX,
   aleatoire: () => number = Math.random,
+  preferees: readonly string[] = [],
 ): string[] {
   const connues = new Set(disponibles.map((s) => s.name));
   const eligibles =
     configurees === null
       ? disponibles.map((s) => s.name)
       : configurees.filter((nom) => connues.has(nom));
-  return melanger([...new Set(eligibles)], aleatoire).slice(0, Math.max(0, max));
+  const uniques = [...new Set(eligibles)];
+  const borne = Math.max(0, max);
+  const reservees = preferees
+    .filter((nom) => uniques.includes(nom))
+    .slice(0, Math.min(ACCUEIL_PREFEREES_MAX, Math.max(0, borne - 1)));
+  const reste = melanger(
+    uniques.filter((nom) => !reservees.includes(nom)),
+    aleatoire,
+  );
+  return [...reservees, ...reste].slice(0, borne);
 }
 
 /**
@@ -90,6 +125,31 @@ export function assemblerDecouverte<T>(
     }
   }
   return melanger(uniques, aleatoire).slice(0, Math.max(0, max));
+}
+
+/**
+ * Ajoute les `nouveaux` éléments à `existants` sans réordonner les premiers,
+ * en écartant les doublons par clé et en bornant le total à `max`. Sert au
+ * remplissage progressif de l'accueil : la grille grandit au fil des sources
+ * qui répondent au lieu de se mélanger à chaque arrivée.
+ */
+export function ajouterSansDoublons<T>(
+  existants: readonly T[],
+  nouveaux: readonly T[],
+  cle: (item: T) => string,
+  max: number = ACCUEIL_CARTES_MAX,
+): T[] {
+  const borne = Math.max(0, max);
+  const vus = new Set(existants.map(cle));
+  const suite = [...existants].slice(0, borne);
+  for (const item of nouveaux) {
+    if (suite.length >= borne) break;
+    const k = cle(item);
+    if (vus.has(k)) continue;
+    vus.add(k);
+    suite.push(item);
+  }
+  return suite;
 }
 
 /** Les grandes cartes « À la une » sont les premières du tirage. */

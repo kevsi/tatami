@@ -12,6 +12,8 @@
  */
 import type { Dispatch, SetStateAction } from 'react';
 import { ZOOM_MAX, ZOOM_MIN } from './lecteur-constantes';
+import { VITESSE_MAX, VITESSE_MIN } from '../lib/auto-defilement';
+import type { ModeLecture } from '../lib/mode-lecture';
 import type { I18n } from './i18n';
 import type { Chapter } from './lecteur-types';
 
@@ -21,6 +23,24 @@ export type LecteurBarreProps = {
   horsLigne: boolean;
   chapter: Chapter;
   chapters: Chapter[];
+  /** Chapitres voisins dans l'ordre de `chapters` (même règle que N/P). */
+  chapitrePrecedent: Chapter | null;
+  chapitreSuivant: Chapter | null;
+  /** Position 1-based du chapitre ouvert dans la série (0 = inconnue). */
+  positionChapitre: number;
+  /** Mode de lecture courant et son écriture (bande, page, sens, double). */
+  modeLecture: ModeLecture;
+  changerModeLecture: (patch: Partial<ModeLecture>) => void;
+  /** Pages sautées par la navigation (2 en double page). */
+  pasPage: number;
+  /** Panneau flottant des options (mode, sens, double, ajustement, zoom, vitesse). */
+  optionsOuvertes: boolean;
+  basculerOptions: () => void;
+  /** Auto-défilement : actif, bascule, vitesse (px/s) et changement de vitesse. */
+  autoActif: boolean;
+  basculerAuto: () => void;
+  vitesseAuto: number;
+  changerVitesseAuto: (v: number) => void;
   chapterLabel: (chapter: Chapter) => string;
   /** Index de la page courante, 0-based. */
   index: number;
@@ -54,6 +74,18 @@ export function LecteurBarre({
   horsLigne,
   chapter,
   chapters,
+  chapitrePrecedent,
+  chapitreSuivant,
+  positionChapitre,
+  modeLecture,
+  changerModeLecture,
+  pasPage,
+  optionsOuvertes,
+  basculerOptions,
+  autoActif,
+  basculerAuto,
+  vitesseAuto,
+  changerVitesseAuto,
   chapterLabel,
   index,
   totalPages,
@@ -77,6 +109,9 @@ export function LecteurBarre({
   openReader,
   t,
 }: LecteurBarreProps) {
+  // En mode pagé RTL, les flèches du dock suivent le sens de lecture : la
+  // « page précédente » est à droite.
+  const sensRtl = modeLecture.mode === 'page' && modeLecture.sens === 'rtl';
   return (
     <>
       {/* Plus d'en-tête nommé au-dessus de la lecture (demandé le
@@ -87,6 +122,19 @@ export function LecteurBarre({
           ramène : lire ne demande pas de boutons sous les yeux. */}
       {dockVisible && (
       <div className="reader-dock" role="toolbar" aria-label={t('lecteur.navigation')}>
+        {/* Flèches de chapitre aux deux extrémités du dock (demandé le
+            2026-12-19) : même ordre et même limite que les raccourcis N/P. */}
+        <button
+          className="seg-btn dock-extremite"
+          data-action="chapitre-precedent"
+          disabled={!chapitrePrecedent}
+          onClick={() => chapitrePrecedent && void openReader(chapitrePrecedent)}
+          aria-label={t('lecteur.chapitre.precedent')}
+          title={t('lecteur.chapitre.precedent')}
+        >
+          {'«'}
+        </button>
+        <div className="reader-dock-milieu">
         <button
           className="seg-btn"
           data-action="retour-fiche"
@@ -165,22 +213,39 @@ export function LecteurBarre({
           <button
             className="seg-btn"
             disabled={index === 0}
-            onClick={() => scrollToPage(index - 1)}
+            onClick={() => scrollToPage(index - pasPage)}
             aria-label={t('lecteur.page.precedente')}
             title={t('lecteur.page.precedente')}
           >
-            {'←'}
+            {sensRtl ? '→' : '←'}
           </button>
           <button
             className="seg-btn"
             disabled={index >= totalPages - 1}
-            onClick={() => scrollToPage(index + 1)}
+            onClick={() => scrollToPage(index + pasPage)}
             aria-label={t('lecteur.page.suivante')}
             title={t('lecteur.page.suivante')}
           >
-            {'→'}
+            {sensRtl ? '←' : '→'}
           </button>
         </div>
+
+        {/* Auto-défilement : la bascule seule dans le dock, la vitesse vit
+            dans le panneau d'options. Le bouton porte son état
+            (`aria-pressed`), donc le glyphe seul ne le décrit pas. */}
+        {modeLecture.mode === 'webtoon' && (
+          <div className="seg" role="group" aria-label={t('lecteur.auto.groupe')}>
+            <button
+              className="seg-btn"
+              aria-pressed={autoActif}
+              onClick={basculerAuto}
+              aria-label={autoActif ? t('lecteur.auto.pause') : t('lecteur.auto.jouer')}
+              title={autoActif ? t('lecteur.auto.pause') : t('lecteur.auto.jouer')}
+            >
+              {autoActif ? '⏸' : '▶'}
+            </button>
+          </div>
+        )}
 
         <button
           className={`seg-btn solo${pleinEcran ? ' on' : ''}`}
@@ -191,36 +256,35 @@ export function LecteurBarre({
           {pleinEcran ? '⤡' : '⤢'}
         </button>
 
-        {/* Rail d'aperçus : affiché par défaut, se souvient d'être masqué.
-            Le libellé seul ne dit rien — un bouton à glyphe porte son nom
-            accessible ET son info-bulle. */}
+        {/* Les réglages de lecture vivent dans un panneau flottant (demandé
+            le 2026-12-19) : le dock ne garde que les gestes de lecture. */}
         <button
-          className={`seg-btn solo${railOuvert ? ' on' : ''}`}
-          aria-pressed={railOuvert}
-          aria-label={railOuvert ? t('lecteur.rail.masquer') : t('lecteur.rail.afficher')}
-          onClick={basculerRail}
-          title={railOuvert ? t('lecteur.rail.masquer') : t('lecteur.rail.afficher')}
+          className={`seg-btn solo${optionsOuvertes ? ' on' : ''}`}
+          aria-pressed={optionsOuvertes}
+          aria-label={t('lecteur.options')}
+          title={t('lecteur.options')}
+          onClick={basculerOptions}
         >
-          {railOuvert ? '▤' : '▥'}
+          {'⚙'}
         </button>
 
-        <label className="zoom">
-          <span className="muted">{zoom}%</span>
-          <input
-            type="range"
-            min={ZOOM_MIN}
-            max={ZOOM_MAX}
-            step={10}
-            value={zoom}
-            onChange={(e) => changeZoom(Number(e.target.value))}
-            onWheel={(e) => {
-              if (!e.ctrlKey) return;
-              e.preventDefault();
-              changeZoom(zoom + (e.deltaY < 0 ? 10 : -10));
-            }}
-            aria-label={t('lecteur.largeur')}
-          />
-        </label>
+        {/* Rail d'aperçus : affiché par défaut, se souvient d'être masqué.
+            Le libellé seul ne dit rien — un bouton à glyphe porte son nom
+            accessible ET son info-bulle. Le rail n'existe qu'en bande. */}
+        {modeLecture.mode === 'webtoon' && (
+          <button
+            className={`seg-btn solo${railOuvert ? ' on' : ''}`}
+            aria-pressed={railOuvert}
+            aria-label={railOuvert ? t('lecteur.rail.masquer') : t('lecteur.rail.afficher')}
+            onClick={basculerRail}
+            title={railOuvert ? t('lecteur.rail.masquer') : t('lecteur.rail.afficher')}
+          >
+            {railOuvert ? '▤' : '▥'}
+          </button>
+        )}
+
+        {/* Le zoom ne règle que la largeur de la bande : en mode pagé,
+            l'ajustement fait ce travail. Il vit dans le panneau d'options. */}
         {chapters.length > 0 && (
           <>
             <select
@@ -249,6 +313,17 @@ export function LecteurBarre({
             <span className="raccourci-clavier" title={t('lecteur.chapitre.raccourci')}>
               {t('lecteur.chapitre.raccourci.court')}
             </span>
+            {positionChapitre > 0 && (
+              <span
+                className="muted"
+                title={t('lecteur.chapitre.position', {
+                  n: positionChapitre,
+                  total: chapters.length,
+                })}
+              >
+                {positionChapitre}/{chapters.length}
+              </span>
+            )}
           </>
         )}
         <form
@@ -282,6 +357,123 @@ export function LecteurBarre({
           />
           <span className="muted">/ {totalPages}</span>
         </form>
+        </div>
+        <button
+          className="seg-btn dock-extremite"
+          data-action="chapitre-suivant"
+          disabled={!chapitreSuivant}
+          onClick={() => chapitreSuivant && void openReader(chapitreSuivant)}
+          aria-label={t('lecteur.chapitre.suivant')}
+          title={t('lecteur.chapitre.suivant')}
+        >
+          {'»'}
+        </button>
+
+        {/* Panneau flottant des options de lecture, posé AU-DESSUS du dock :
+            enfant du dock (positionné en absolu), donc il suit sa hauteur
+            réelle et ne le chevauche jamais, même quand la barre passe sur
+            deux lignes. Même esprit que le rail d'aperçus, qui flotte à côté
+            de la bande. */}
+        {optionsOuvertes && (
+          <div className="options-lecture" role="dialog" aria-label={t('lecteur.options')}>
+            <div className="options-tete">
+              <b>{t('lecteur.options')}</b>
+              <button
+                className="btn btn-ghost"
+                onClick={basculerOptions}
+                aria-label={t('lecteur.options.fermer')}
+                title={t('lecteur.options.fermer')}
+              >
+                {'×'}
+              </button>
+            </div>
+
+            <label className="options-ligne">
+              <span>{t('lecteur.mode')}</span>
+              <select
+                className="chapter-select"
+                value={modeLecture.mode}
+                onChange={(e) => changerModeLecture({ mode: e.target.value as ModeLecture['mode'] })}
+              >
+                <option value="webtoon">{t('lecteur.mode.webtoon')}</option>
+                <option value="page">{t('lecteur.mode.page')}</option>
+              </select>
+            </label>
+
+            {modeLecture.mode === 'page' ? (
+              <>
+                <div className="options-ligne">
+                  <span>{t('lecteur.mode.sens')}</span>
+                  <button
+                    className="seg-btn solo"
+                    aria-pressed={modeLecture.sens === 'rtl'}
+                    onClick={() =>
+                      changerModeLecture({ sens: modeLecture.sens === 'rtl' ? 'ltr' : 'rtl' })
+                    }
+                    aria-label={t('lecteur.mode.sens')}
+                  >
+                    {modeLecture.sens.toUpperCase()}
+                  </button>
+                </div>
+                <label className="options-ligne">
+                  <span>{t('lecteur.mode.double')}</span>
+                  <input
+                    type="checkbox"
+                    checked={modeLecture.double}
+                    onChange={() => changerModeLecture({ double: !modeLecture.double })}
+                  />
+                </label>
+                <label className="options-ligne">
+                  <span>{t('lecteur.mode.ajustement')}</span>
+                  <select
+                    className="chapter-select"
+                    value={modeLecture.ajustement}
+                    onChange={(e) =>
+                      changerModeLecture({
+                        ajustement: e.target.value as ModeLecture['ajustement'],
+                      })
+                    }
+                  >
+                    <option value="largeur">{t('lecteur.mode.largeur')}</option>
+                    <option value="hauteur">{t('lecteur.mode.hauteur')}</option>
+                  </select>
+                </label>
+              </>
+            ) : (
+              <>
+                <label className="options-ligne">
+                  <span>
+                    {t('lecteur.largeur')} · {zoom}%
+                  </span>
+                  <input
+                    type="range"
+                    min={ZOOM_MIN}
+                    max={ZOOM_MAX}
+                    step={10}
+                    value={zoom}
+                    onChange={(e) => changeZoom(Number(e.target.value))}
+                    aria-label={t('lecteur.largeur')}
+                  />
+                </label>
+                <label className="options-ligne">
+                  <span>
+                    {t('lecteur.auto.vitesse')} ·{' '}
+                    {t('lecteur.auto.vitesse.valeur', { n: vitesseAuto })}
+                  </span>
+                  <input
+                    type="range"
+                    min={VITESSE_MIN}
+                    max={VITESSE_MAX}
+                    step={10}
+                    value={vitesseAuto}
+                    onChange={(e) => changerVitesseAuto(Number(e.target.value))}
+                    aria-label={t('lecteur.auto.vitesse')}
+                  />
+                </label>
+              </>
+            )}
+          </div>
+        )}
       </div>
       )}
     </>

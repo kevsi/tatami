@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { bandeVirtualisableEst, decalageAncrage, fenetreBande, hauteurRendueMesuree, hauteursBande, largeurImagePx, offsetsBande, pasDeDefilement } from '../lib/bande-hauteurs';
@@ -51,17 +52,33 @@ import {
   ACCUEIL_SOURCES_KEY,
   ACCUEIL_SOURCES_MAX,
   ACCUEIL_UNE_MAX,
+  ajouterSansDoublons,
   assemblerDecouverte,
   lireSourcesAccueil,
+  melanger,
   repartirTaillesCartes,
   selectionALaUne,
   sourcesDeLAcueil,
+  sourcesPreferees,
 } from '../lib/accueil-decouverte';
+import { aRevalider, enfilerParSource } from '../lib/revalidation';
+import { lireVitesse, prochainDefilement, VITESSE_DEFAUT } from '../lib/auto-defilement';
+import {
+  ecrireModeLecture,
+  lireModeLecture,
+  MODE_LECTURE_DEFAUT,
+  // `pagesAffichees` existe déjà dans `quota-pages` (pages chargées de la bande) :
+  // deux fonctions du même nom, donc une seule peut garder son nom à l'import.
+  pagesAffichees as pagesAfficheesMode,
+  pasNavigation,
+  type ModeLecture,
+} from '../lib/mode-lecture';
 import { SECTIONS_PARAMETRES, ancreSection } from '../lib/parametres-sections';
 import { LecteurBande } from './bande-lecteur';
 import { LecteurBarre } from './barre-lecteur';
+import { LecteurPage } from './lecteur-page';
 import type { Chapter, Page } from './lecteur-types';
-import { RAIL_ECART, RAIL_PAS, RAIL_TUILE_H, ZOOM_MAX, ZOOM_MIN } from './lecteur-constantes';
+import { RAIL_COLONNES, RAIL_ECART, RAIL_PAS, RAIL_TUILE_H, ZOOM_MAX, ZOOM_MIN } from './lecteur-constantes';
 import {
   codeErreurMaj,
   doitVerifierAuto,
@@ -192,6 +209,11 @@ type Favorite = {
   added_at: number;
   category_id: number | null;
   category_color: number | null;
+  /** Nombre de chapitres de la série, mémorisé à l'ouverture de la fiche.
+   *  `0` = inconnu. Rempli par le cœur (`favorites.chapters_total`). */
+  chapters_total: number;
+  /** Chapitres marqués lus, déjà borné par `chapters_total` côté Rust. */
+  chapters_read: number;
 };
 
 /** Tâche 3.2 — un chapitre tel que le planificateur le rapporte.
@@ -267,6 +289,8 @@ type PlanReglages = {
   max_par_passe: number;
   max_sources_par_passe: number;
   actif: boolean;
+  /** Télécharge les nouveaux chapitres des favoris à leur détection. */
+  auto_download: boolean;
   periode_min_s: number;
   delai_source_min_s: number;
   max_par_passe_max: number;
@@ -292,6 +316,7 @@ type PlanPatch = Partial<{
   maxParPasse: number;
   maxSourcesParPasse: number;
   actif: boolean;
+  autoDownload: boolean;
 }>;
 
 /** Périodes proposées, en secondes. Le plancher est **filtré** à l'affichage
@@ -632,6 +657,11 @@ const RATINGS = [
 const TIMEOUTS = [30, 60, 120] as const;
 
 const INCOGNITO_KEY = 'tatami.incognito';
+/** Préférence : le tirage de l'accueil tient compte des favoris et lectures. */
+const ACCUEIL_PERSO_KEY = 'tatami.accueil.perso';
+/** Derniers termes cherchés (6 au plus), proposés sous le champ. */
+const RECH_RECENTS_KEY = 'tatami.recherche.recent';
+const RECH_RECENTS_MAX = 6;
 // Préférences de la mise à jour **de l'application** (ADR 0020).
 //
 // `tatami.maj` désigne déjà les **chapitres** nouveaux du planificateur : le
@@ -647,8 +677,10 @@ const RECENT_LIMIT = 24;
 /** Délai maximal d'une requête de découverte de l'accueil : c'est du trafic
  *  de fond, et le réglage utilisateur peut aller à 60 s. Mesuré le
  *  2026-12-19 sur l'app réelle : 2 réponses pour 11 requêtes, donc une passe
- *  pouvait durer une minute et un clic ressemblait à une panne. */
-const DELAI_DECOUVERTE_S = 20;
+ *  pouvait durer une minute et un clic ressemblait à une panne.
+ *  10 s et non 8 : `list_timeout` côté Rust borne `timeout_secs` à 10 s
+ *  minimum, un 8 serait silencieusement relevé à 10. */
+const DELAI_DECOUVERTE_S = 10;
 
 /** Écart d'apparition entre deux cartes de la découverte (cascade bornée). */
 const DELAI_CASCADE_MS = 35;
@@ -680,7 +712,7 @@ function loadPrefs(): {
 }
 const TABS = [
   { id: 'home', cle: 'nav.accueil' },
-  { id: 'lectures', cle: 'nav.mesLectures' },
+  { id: 'lectures', cle: 'nav.collection' },
   { id: 'catalog', cle: 'nav.catalogues' },
   { id: 'downloads', cle: 'nav.telechargements' },
   { id: 'settings', cle: 'nav.parametres' },
@@ -1312,6 +1344,12 @@ type SavedQueue = { items: Manga[]; startedAt: number };
 const QUEUE_KEY = 'tatami.queue';
 const READER_ZOOM_KEY = 'tatami.readerZoom';
 const RAIL_KEY = 'tatami.readerRail';
+// Vitesse d'auto-défilement choisie : une préférence d'affichage, donc
+// `localStorage` (AGENTS.md §6), lue après hydratation comme le zoom.
+const AUTO_VITESSE_KEY = 'tatami.readerAutoVitesse';
+// Mode de lecture (bande/pagé, sens, double page, ajustement) : même nature,
+// même mécanisme. Le défaut est la bande, comportement historique.
+const MODE_LECTURE_KEY = 'tatami.readerMode';
 
 function loadSavedQueue(): SavedQueue | null {
   if (typeof window === 'undefined') return null;
@@ -1481,6 +1519,11 @@ export default function Home() {
   // `mangaQuery` (cherche **dans** la source ouverte) : les trois cohabitent,
   // et c'est justement leur confusion qui rendait un webtoon introuvable.
   const [rechQuery, setRechQuery] = useState('');
+  // Langue des sources interrogées : 'all' = toutes les actives. Le front
+  // résout la liste et Rust la borne (paramètre `sources`).
+  const [rechLang, setRechLang] = useState('all');
+  // Derniers termes cherchés : un clic les remet dans le champ.
+  const [rechRecents, setRechRecents] = useState<string[]>([]);
   const [rechBusy, setRechBusy] = useState(false);
   const [rechResultats, setRechResultats] = useState<Manga[]>([]);
   const [rechResume, setRechResume] = useState<ResumeRecherche | null>(null);
@@ -1526,10 +1569,16 @@ export default function Home() {
   const cacheInfo = useRef(new Map<string, Manga>());
   const cachePages = useRef(new Map<string, Page[]>());
   // Clés de `cachePages` dont la liste vient du **cache disque** (session
-  // précédente) et non du réseau de cette session : ses URL d'images peuvent
-  // expirer côté CDN, donc elles sont revalidées au moment de s'en servir —
-  // pas au moment où on les reçoit (chantier perf 2026-10-19, A).
-  const pagesDuDisque = useRef(new Set<string>());
+  // précédente) et instant de son écriture (`cacheAt`, epoch ms) : ses URL
+  // d'images peuvent expirer côté CDN, donc elles sont revalidées au moment de
+  // s'en servir — pas au moment où on les reçoit — et seulement si l'entrée
+  // dépasse le seuil de fraîcheur (`lib/revalidation.ts`).
+  const pagesDuDisque = useRef(new Map<string, number>());
+  // Chapitre dont la revalidation `pages` attend qu'une image soit traitée
+  // (décodée ou en erreur) : lancée à l'ouverture, `pages refresh: true` prend
+  // le verrou de source et bloque les `fetchImage` du même chapitre (mesuré le
+  // 2026-12-19 : LELSCANVF 1,63 s → 2,94 s).
+  const pagesARevalider = useRef<{ src: string; chapterUrl: string; cle: string } | null>(null);
   // Requêtes `pages` en vol, clé = `source|chapitre` : un pré-chargement et le
   // clic sur le même chapitre partagent la même promesse. Sans cela, le moteur
   // — qui sérialise un chapitre à la fois par source — ferait attendre le clic
@@ -1571,7 +1620,7 @@ export default function Home() {
       const list = r.pages ?? [];
       if (list.length > 0) {
         cachePages.current.set(cle, list);
-        if (r.cacheAt) pagesDuDisque.current.add(cle);
+        if (r.cacheAt) pagesDuDisque.current.set(cle, r.cacheAt);
         else pagesDuDisque.current.delete(cle);
       }
       return list;
@@ -1611,6 +1660,21 @@ export default function Home() {
   // `pickChapters`) : un `scrollIntoView` direct serait exécuté avant le rendu.
   const [reveal, setReveal] = useState(0);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  // Chapitres marqués lus pour la fiche OUVERTE (URLs). Rechargé à chaque
+  // ouverture : c'est la base qui fait foi, pas un état de session.
+  const [lus, setLus] = useState<Set<string>>(new Set());
+  // Bibliothèque : filtre de catégorie et tri d'affichage. Purement visuel,
+  // donc l'état de session suffit (rien n'est écrit en base).
+  const [biblioCat, setBiblioCat] = useState<number | 'all' | 'none'>('all');
+  const [biblioTri, setBiblioTri] = useState<'recent' | 'az' | 'za'>('recent');
+  // Sous-vue de « Ma collection » : favoris, historique et signets étaient
+  // deux écrans voisins qui rendaient la même carte.
+  const [sousVueCollection, setSousVueCollection] = useState<
+    'favoris' | 'historique' | 'signets'
+  >('favoris');
+  // Recherche dans la collection : filtre la sous-vue affichée (titre, source,
+  // catégorie, chapitre). Purement visuel, donc l'état de session suffit.
+  const [collectionQuery, setCollectionQuery] = useState('');
   const [downloading, setDownloading] = useState(false);
   // Mise à jour de l'application (ADR 0020). `majApp` et non `maj` : `maj`
   // désigne déjà les nouveaux chapitres du planificateur (voir `MAJ_KEY`).
@@ -1634,6 +1698,9 @@ export default function Home() {
   // lot déjà terminé.
   const [lotChapitres, setLotChapitres] = useState<LotChapitres | null>(null);
   const lotActif = useRef(false);
+  // Bilan du lot en cours (succès, échecs) : un ref, parce que la clôture de
+  // la file s'exécute dans une fermeture ancienne et lirait un état périmé.
+  const lotBilan = useRef({ done: 0, failed: 0 });
   const [progressParSource, setProgressParSource] = useState<Map<string, Progress>>(() => new Map());
   const [tab, setTab] = useState<string>('home');
   // Tâche 3.2 — le flux « mises à jour ». État propre : il est relu au
@@ -1811,6 +1878,22 @@ export default function Home() {
   // Recherche du sommaire des Paramètres (interface inspirée de la maquette
   // du 2026-12-19 : un champ en tête de la barre latérale).
   const [rechercheReglage, setRechercheReglage] = useState('');
+  // Personnalisation du tirage (favoris + lectures). Lue au montage comme les
+  // autres préférences, et mirée dans un ref : les passes de découverte ne
+  // doivent pas dépendre d'un booléen ou d'un tableau recréé à chaque rendu.
+  const [persoAccueil, setPersoAccueil] = useState(true);
+  const persoLue = useRef(true);
+  const prefereesLues = useRef<string[]>([]);
+  const prefereesAccueil = useMemo(
+    () => sourcesPreferees(favorites, recent),
+    [favorites, recent],
+  );
+  useEffect(() => {
+    persoLue.current = persoAccueil;
+  }, [persoAccueil]);
+  useEffect(() => {
+    prefereesLues.current = prefereesAccueil;
+  }, [prefereesAccueil]);
   // Petite carte cliquée dans « À la une » : elle devient la grande carte.
   const [uneIndex, setUneIndex] = useState(0);
   // Génération du tirage : la réponse d'une passe partie avant une nouvelle
@@ -2162,14 +2245,34 @@ export default function Home() {
    *  rendu recharge l'image qui redéclenche `onLoad` : une boucle de rendus dont
    *  rien ne prouve qu'elle s'arrêterait. La comparaison rend l'opération
    *  idempotente, donc elle se stabilise au bout d'un rendu par page. */
+  /** Lance la revalidation `pages` mise en attente dès qu'une image du chapitre
+   *  a été traitée (décodée via `noterDims`, ou en erreur). `rafraichirPages`
+   *  n'utilise que des refs et des setters stables : la première capture reste
+   *  valable pour toute la session. */
+  const lancerPagesEnAttente = useCallback(() => {
+    const attente = pagesARevalider.current;
+    if (!attente) return;
+    pagesARevalider.current = null;
+    void rafraichirPages(attente.src, attente.chapterUrl, attente.cle);
+  }, []);
   const noterDims = useCallback((i: number, w: number, h: number) => {
     if (w <= 1 || h <= 1) return;
+    lancerPagesEnAttente();
     setDimsPages((prec) => {
       const avant = prec[i];
       if (avant && avant.w === w && avant.h === h) return prec;
       return { ...prec, [i]: { w, h } };
     });
-  }, []);
+  }, [lancerPagesEnAttente]);
+  /** Même déclencheur pour une page qui échoue : le lecteur doit afficher son
+   *  repli sans attendre une revalidation qui ne bloquera plus les images. */
+  const noterPagesEnErreur = useCallback<Dispatch<SetStateAction<Set<number>>>>(
+    (action) => {
+      setPagesEnErreur(action);
+      lancerPagesEnAttente();
+    },
+    [lancerPagesEnAttente],
+  );
   /** Page sur laquelle la bande doit se placer à la prochaine ouverture.
    *
    *  Déclarée ici, et non près de l'effet qui la consomme : `openReaderAt` la
@@ -2191,6 +2294,14 @@ export default function Home() {
   // déjà posé sur `.webtoon`).
   const railRef = useRef<HTMLElement | null>(null);
   const [railOuvert, setRailOuvert] = useState(true);
+  // Défilement automatique de la bande : joue tant que l'utilisateur ne
+  // touche pas, et la vitesse retenue est une préférence d'affichage.
+  const [autoActif, setAutoActif] = useState(false);
+  const [vitesseAuto, setVitesseAuto] = useState<number>(VITESSE_DEFAUT);
+  // Mode de lecture (bande ou pagé, sens, double page, ajustement).
+  const [modeLecture, setModeLecture] = useState<ModeLecture>(MODE_LECTURE_DEFAUT);
+  // Panneau flottant des options de lecture : le dock reste court.
+  const [optionsLecteur, setOptionsLecteur] = useState(false);
   // Dock d'outils du lecteur : il s'efface pendant le défilement (on lit, on
   // ne clique pas) et revient au clic dans la zone de lecture (demandé le
   // 2026-12-19). Un booléen suffit : le dock est monté/démonté, donc rien
@@ -2374,6 +2485,8 @@ export default function Home() {
       // sa valeur vit dans le navigateur et le HTML statique ne peut pas la
       // contenir (l'initialiseur paresseux créerait un écart d'hydratation).
       setRailOuvert(window.localStorage.getItem(RAIL_KEY) !== '0');
+      setVitesseAuto(lireVitesse(window.localStorage.getItem(AUTO_VITESSE_KEY)));
+      setModeLecture(lireModeLecture(window.localStorage.getItem(MODE_LECTURE_KEY)));
       // Même raison pour ces deux-là : leur valeur vit dans le navigateur, donc
       // le HTML statique du serveur ne peut pas la contenir.
       setMaj(loadMaj());
@@ -2828,12 +2941,20 @@ export default function Home() {
     [t, chargerPlan],
   );
 
+  // Première lecture de la bibliothèque de téléchargements : c'est elle qui
+  // affiche le squelette. Les rafraîchissements suivants (un par chapitre dans
+  // une file) ne doivent PAS le réafficher : la grille clignoterait à chaque
+  // chapitre au lieu de se mettre à jour.
+  const bibliothequeDejaChargee = useRef(false);
   const refreshDownloads = useCallback(() => {
-    setBibliothequeCharge(true);
+    if (!bibliothequeDejaChargee.current) setBibliothequeCharge(true);
     invoke<LibraryItem[]>('list_library', { root: '' })
       .then((items) => setLibrary(items ?? []))
       .catch(() => setLibrary([]))
-      .finally(() => setBibliothequeCharge(false));
+      .finally(() => {
+        bibliothequeDejaChargee.current = true;
+        setBibliothequeCharge(false);
+      });
   }, []);
 
   /** Tâche 2.4 — importe un dossier de `.cbz` déjà téléchargés.
@@ -3068,9 +3189,20 @@ export default function Home() {
   useEffect(() => {
     try {
       setSourcesAccueil(lireSourcesAccueil(window.localStorage.getItem(ACCUEIL_SOURCES_KEY)));
+      // Absence de clé = personnalisation active (le défaut utile).
+      setPersoAccueil(window.localStorage.getItem(ACCUEIL_PERSO_KEY) !== '0');
     } catch {
       setSourcesAccueil(null);
     }
+    // Termes récents : même lecture tolérante (un JSON cassé ne doit pas
+    // empêcher l'écran de s'ouvrir).
+    try {
+      const bruts = window.localStorage.getItem(RECH_RECENTS_KEY);
+      const lus: unknown = bruts ? JSON.parse(bruts) : [];
+      if (Array.isArray(lus)) {
+        setRechRecents(lus.filter((x): x is string => typeof x === 'string').slice(0, RECH_RECENTS_MAX));
+      }
+    } catch {}
   }, []);
   /* eslint-enable react-hooks/set-state-in-effect */
 
@@ -3080,7 +3212,11 @@ export default function Home() {
    *  des autres. C'est du trafic de fond : chaque requête passe par la porte
    *  de politesse partagée (`attendreTourAutomatique`), comme la marche des
    *  derniers chapitres. */
-  const demanderCartes = useCallback(async (noms: readonly string[], avancer = false): Promise<Manga[]> => {
+  const demanderCartes = useCallback(async (
+    noms: readonly string[],
+    avancer = false,
+    surArrivee?: (liste: Manga[]) => void,
+  ): Promise<Manga[]> => {
     const listes = await Promise.allSettled(
       noms.map(async (nom) => {
         await attendreTourAutomatique(nom);
@@ -3105,14 +3241,17 @@ export default function Home() {
           // le clic « Charger plus » semblait sans effet.
           timeoutSecs: Math.min(listTimeout, DELAI_DECOUVERTE_S),
         });
+        const recues = r.list ?? [];
         if (avancer) {
-          const recues = r.list ?? [];
           // Une source épuisée (0 reçue) garde son offset : le faire croître
           // indéfiniment ne rendrait rien de plus.
           if (recues.length > 0) offsetsPlus.current.set(nom, offset + recues.length);
-          return recues;
         }
-        return r.list ?? [];
+        // Rendu progressif : chaque source qui répond met ses cartes à
+        // l'écran sans attendre la plus lente (une source morte peut prendre
+        // jusqu'au plafond de 8 s).
+        if (recues.length > 0) surArrivee?.(recues);
+        return recues;
       }),
     );
     return assemblerDecouverte(
@@ -3150,9 +3289,31 @@ export default function Home() {
       // n'a aucune valeur. Le second tirage n'a lieu que si le premier n'a rien
       // rendu, donc le cas nominal reste une seule passe de 6 requêtes.
       for (let essai = 0; essai < 2 && assemblees.length === 0; essai++) {
-        const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sourcesActives, ACCUEIL_SOURCES_MAX);
+        const sourcesCiblees = sourcesDeLAcueil(
+          sourcesAccueil,
+          sourcesActives,
+          ACCUEIL_SOURCES_MAX,
+          Math.random,
+          persoLue.current ? prefereesLues.current : [],
+        );
         if (sourcesCiblees.length === 0) break;
-        assemblees = await demanderCartes(sourcesCiblees);
+        // Rendu progressif (revue du 2026-12-19) : chaque source qui répond
+        // pose ses cartes sans attendre la plus lente (plafond 8 s, une source
+        // morte pouvait retenir la grille entière). Quand la sélection change
+        // ou que la grille est vide, l'écran suit l'accumulation ; sinon
+        // l'ancienne grille reste intacte jusqu'à l'assemblage final.
+        assemblees = await demanderCartes(sourcesCiblees, false, (recues) => {
+          if (generation !== decouverteGen.current) return;
+          assemblees = ajouterSansDoublons(
+            assemblees,
+            recues,
+            (m) => `${m.source}|${m.url}`,
+            ACCUEIL_CARTES_MAX,
+          );
+          if (selectionChangee || cartesLues.current.length === 0) {
+            setCartesDecouverte(assemblees);
+          }
+        });
         // Une nouvelle passe (sélection modifiée, filtre de contenu changé) a
         // démarré pendant celle-ci : sa réponse ne décrit plus l'écran.
         if (generation !== decouverteGen.current) return;
@@ -3190,7 +3351,13 @@ export default function Home() {
       // fois. La seconde passe avance dans les sources (offsetsPlus) et n'a
       // lieu que si la première n'a rien apporté de neuf.
       for (let essai = 0; essai < 2; essai++) {
-        const sourcesCiblees = sourcesDeLAcueil(sourcesAccueil, sourcesActives, ACCUEIL_SOURCES_MAX);
+        const sourcesCiblees = sourcesDeLAcueil(
+          sourcesAccueil,
+          sourcesActives,
+          ACCUEIL_SOURCES_MAX,
+          Math.random,
+          persoLue.current ? prefereesLues.current : [],
+        );
         if (sourcesCiblees.length === 0) {
           setNotice(t('accueil.decouverte.plus.rien'));
           return;
@@ -3669,6 +3836,9 @@ export default function Home() {
               // reste visible sous « Sans catégorie » jusqu'au choix.
               category_id: null,
               category_color: null,
+              // Aucun chapitre n'est encore marqué lu pour cette série.
+              chapters_total: 0,
+              chapters_read: 0,
             },
             ...prev,
           ]
@@ -3850,8 +4020,12 @@ export default function Home() {
       const items = r.list ?? [];
       // Réponse servie par le cache disque : la première page est revalidée en
       // arrière-plan — les titres publiés depuis apparaissent sans clic, et la
-      // réponse fraîche remplace l'entrée du cache au passage.
-      if (r.cacheAt && offset === 0) void rafraichirCatalogue(requete, generation);
+      // réponse fraîche remplace l'entrée du cache au passage. Seulement si
+      // l'entrée a dépassé le seuil de fraîcheur (`lib/revalidation.ts`) : un
+      // cache de dix minutes n'a pas besoin d'un appel réseau.
+      if (offset === 0 && aRevalider(r.cacheAt, 'catalogue')) {
+        void rafraichirCatalogue(requete, generation);
+      }
       // L'action vient de réussir : le compteur de challenges consécutifs
       // retombe à zéro pour ce couple (source, action). Sans cette remise,
       // une source qui a défié l'utilisateur deux fois resterait marquée
@@ -4266,6 +4440,9 @@ function nomSource(s: Source): string {
       setChapterLimit(CHAPTER_PAGE);
       setChapterQuery('');
       setChecked(new Set());
+      setLus(new Set());
+      chargerLus(m, cleFiche);
+      noterTotalChapitres(m, chapitresEnCache.length);
       setLoadingState(false);
       setError(null);
       void invoke<Progression | null>('derniere_lecture', {
@@ -4289,6 +4466,8 @@ function nomSource(s: Source): string {
     setChapterLimit(CHAPTER_PAGE);
     setChapterQuery('');
     setChecked(new Set());
+    setLus(new Set());
+    chargerLus(m, cleFiche);
     // **La reprise est lue ici, et pas seulement par le lecteur.** Le lecteur
     // écrit sa position dans l'historique (`save_progress`, effet plus bas), et
     // cette donnée n'était relue nulle part. Mesuré le 2026-10-09 : revenir sur
@@ -4323,8 +4502,8 @@ function nomSource(s: Source): string {
         if (r.manga) cacheInfo.current.set(cleFiche, r.manga);
         // Fiche servie par le cache disque : revalidée en arrière-plan (le
         // résumé, les genres et la couverture peuvent dater d'une session
-        // précédente), sans retarder l'affichage.
-        if (r.cacheAt) void rafraichirDetailsFiche(m, cleFiche);
+        // précédente), sans retarder l'affichage — au-delà du seuil de fraîcheur.
+        if (aRevalider(r.cacheAt, 'fiche')) void rafraichirDetailsFiche(m, cleFiche);
         // Les deux sources de classification se contredisent : mesuré,
         // WAMANGA classe `ADULT` dans la liste mais `UNKNOWN` sur la fiche,
         // MANGABUFF fait l'inverse. On prend donc la PREMIÈRE valeur connue,
@@ -4363,10 +4542,11 @@ function nomSource(s: Source): string {
       });
       setChapters(r.chapters ?? []);
       cacheChapitres.current.set(cleFiche, r.chapters ?? []);
+      noterTotalChapitres(m, r.chapters?.length ?? 0);
       // Liste servie par le cache disque : revalidée en arrière-plan pour que
       // les chapitres publiés depuis apparaissent, sans retarder l'affichage
-      // qui vient de rendre du déjà connu.
-      if (r.cacheAt) void rafraichirChapitres(m, cleFiche);
+      // qui vient de rendre du déjà connu — au-delà du seuil de fraîcheur.
+      if (aRevalider(r.cacheAt, 'chapitres')) void rafraichirChapitres(m, cleFiche);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -4388,39 +4568,46 @@ function nomSource(s: Source): string {
   // ---------------------------------------------------------------------------
 
   /** Revalide en arrière-plan une liste de chapitres servie par le cache
-   *  disque (fiche). */
+   *  disque (fiche). Sérialisé par source avec les autres revalidations :
+   *  ouvrir une fiche ne doit pas lancer `details` et `chapters` en même temps
+   *  sur le même parser. */
   async function rafraichirChapitres(m: Manga, cleFiche: string) {
-    try {
-      const frais = await invoke<{ chapters: Chapter[] }>('chapters', {
-        source: m.source,
-        mangaUrl: m.url,
-        mangaTitle: m.title,
-        refresh: true,
-      });
-      const list = frais.chapters ?? [];
-      if (list.length === 0) return;
-      cacheChapitres.current.set(cleFiche, list);
-      if (ficheOuverte.current === cleFiche) setChapters(list);
-    } catch {
-      // silencieux : la liste affichée reste celle du cache
-    }
+    await enfilerParSource(m.source, async () => {
+      try {
+        const frais = await invoke<{ chapters: Chapter[] }>('chapters', {
+          source: m.source,
+          mangaUrl: m.url,
+          mangaTitle: m.title,
+          refresh: true,
+        });
+        const list = frais.chapters ?? [];
+        if (list.length === 0) return;
+        cacheChapitres.current.set(cleFiche, list);
+        noterTotalChapitres(m, list.length);
+        if (ficheOuverte.current === cleFiche) setChapters(list);
+      } catch {
+        // silencieux : la liste affichée reste celle du cache
+      }
+    });
   }
 
   /** Revalide en arrière-plan une fiche servie par le cache disque. */
   async function rafraichirDetailsFiche(m: Manga, cleFiche: string) {
-    try {
-      const frais = await invoke<{ manga: Manga }>('details', {
-        source: m.source,
-        mangaUrl: m.url,
-        mangaTitle: m.title,
-        refresh: true,
-      });
-      if (!frais.manga) return;
-      cacheInfo.current.set(cleFiche, frais.manga);
-      if (ficheOuverte.current === cleFiche) setInfo(frais.manga);
-    } catch {
-      // silencieux : la fiche affichée reste celle du cache
-    }
+    await enfilerParSource(m.source, async () => {
+      try {
+        const frais = await invoke<{ manga: Manga }>('details', {
+          source: m.source,
+          mangaUrl: m.url,
+          mangaTitle: m.title,
+          refresh: true,
+        });
+        if (!frais.manga) return;
+        cacheInfo.current.set(cleFiche, frais.manga);
+        if (ficheOuverte.current === cleFiche) setInfo(frais.manga);
+      } catch {
+        // silencieux : la fiche affichée reste celle du cache
+      }
+    });
   }
 
   /** La liste de chapitres d'une REPRISE, rafraîchie quand le cache disque ne
@@ -4436,12 +4623,14 @@ function nomSource(s: Source): string {
     const list = reponse.chapters ?? [];
     if (!reponse.cacheAt || list.some((c) => c.url === chapitreUrl)) return list;
     try {
-      const frais = await invoke<{ chapters: Chapter[] }>('chapters', {
-        source: cible.source,
-        mangaUrl: cible.url,
-        mangaTitle: cible.title,
-        refresh: true,
-      });
+      const frais = await enfilerParSource(cible.source, () =>
+        invoke<{ chapters: Chapter[] }>('chapters', {
+          source: cible.source,
+          mangaUrl: cible.url,
+          mangaTitle: cible.title,
+          refresh: true,
+        }),
+      );
       const fraisList = frais.chapters ?? [];
       if (fraisList.length === 0) return list;
       cacheChapitres.current.set(`${cible.source}|${cible.url}`, fraisList);
@@ -4460,12 +4649,14 @@ function nomSource(s: Source): string {
     chapitreUrl: string,
   ): Promise<Chapter | null> {
     try {
-      const frais = await invoke<{ chapters: Chapter[] }>('chapters', {
-        source: cible.source,
-        mangaUrl: cible.url,
-        mangaTitle: cible.title,
-        refresh: true,
-      });
+      const frais = await enfilerParSource(cible.source, () =>
+        invoke<{ chapters: Chapter[] }>('chapters', {
+          source: cible.source,
+          mangaUrl: cible.url,
+          mangaTitle: cible.title,
+          refresh: true,
+        }),
+      );
       const list = frais.chapters ?? [];
       if (list.length === 0) return null;
       const cle = `${cible.source}|${cible.url}`;
@@ -4483,24 +4674,26 @@ function nomSource(s: Source): string {
    *  pas bougé — un remplacement de longueur différente décalerait l'index et
    *  les ancres de la bande en cours de lecture. */
   async function rafraichirPages(src: string, chapterUrl: string, cle: string) {
-    try {
-      const frais = await invoke<{ pages: Page[] }>('pages', {
-        source: src,
-        chapterUrl,
-        refresh: true,
-      });
-      const list = frais.pages ?? [];
-      if (list.length === 0) return;
-      cachePages.current.set(cle, list);
-      pagesDuDisque.current.delete(cle);
-      setReader((prev) =>
-        prev && prev.chapter.url === chapterUrl && prev.pages.length === list.length
-          ? { ...prev, pages: list }
-          : prev,
-      );
-    } catch {
-      // silencieux : les images du cache s'affichent, ou montrent leur repli
-    }
+    await enfilerParSource(src, async () => {
+      try {
+        const frais = await invoke<{ pages: Page[] }>('pages', {
+          source: src,
+          chapterUrl,
+          refresh: true,
+        });
+        const list = frais.pages ?? [];
+        if (list.length === 0) return;
+        cachePages.current.set(cle, list);
+        pagesDuDisque.current.delete(cle);
+        setReader((prev) =>
+          prev && prev.chapter.url === chapterUrl && prev.pages.length === list.length
+            ? { ...prev, pages: list }
+            : prev,
+        );
+      } catch {
+        // silencieux : les images du cache s'affichent, ou montrent leur repli
+      }
+    });
   }
 
   /** Revalide en arrière-plan la **première page** d'un catalogue servie par
@@ -4519,28 +4712,30 @@ function nomSource(s: Source): string {
     },
     generation: number,
   ) {
-    try {
-      const frais = await invoke<{ list: Manga[] }>('latest', { ...requete, refresh: true });
-      clearHealthFor([requete.source]);
-      setHealth(loadHealth());
-      const items = frais.list ?? [];
-      if (items.length === 0 || catalogueGen.current !== generation) return;
-      // Le rafraîchissement ne porte que la **première page** : il ne doit
-      // jamais réduire une grille que l'utilisateur a déjà paginée (avant, il
-      // la ramenait à 1 page, et « Voir plus » repartait de l'offset stale).
-      // On remplace seulement le début du tableau ; les pages suivantes sont
-      // recollées, dédoublonnées par `source|url`.
-      setLatest((prev) => fusionnerPremierePage(prev, items, mangaKey));
-    } catch (e) {
-      // La grille garde le cache, mais l'état de santé reflète l'échec de la
-      // revalidation réseau au lieu de laisser une date ancienne.
-      const raw = String(e);
-      if (!challengeUrl(raw)) {
-        const code = raw.slice(0, raw.indexOf(':') > 0 ? raw.indexOf(':') : 12);
-        noteHealth([requete.source], code, describeError(raw, requete.source, t));
+    await enfilerParSource(requete.source, async () => {
+      try {
+        const frais = await invoke<{ list: Manga[] }>('latest', { ...requete, refresh: true });
+        clearHealthFor([requete.source]);
         setHealth(loadHealth());
+        const items = frais.list ?? [];
+        if (items.length === 0 || catalogueGen.current !== generation) return;
+        // Le rafraîchissement ne porte que la **première page** : il ne doit
+        // jamais réduire une grille que l'utilisateur a déjà paginée (avant, il
+        // la ramenait à 1 page, et « Voir plus » repartait de l'offset stale).
+        // On remplace seulement le début du tableau ; les pages suivantes sont
+        // recollées, dédoublonnées par `source|url`.
+        setLatest((prev) => fusionnerPremierePage(prev, items, mangaKey));
+      } catch (e) {
+        // La grille garde le cache, mais l'état de santé reflète l'échec de la
+        // revalidation réseau au lieu de laisser une date ancienne.
+        const raw = String(e);
+        if (!challengeUrl(raw)) {
+          const code = raw.slice(0, raw.indexOf(':') > 0 ? raw.indexOf(':') : 12);
+          noteHealth([requete.source], code, describeError(raw, requete.source, t));
+          setHealth(loadHealth());
+        }
       }
-    }
+    });
   }
 
   /** Lance une recherche globale. L'`id` de passe est généré **ici** et
@@ -4557,6 +4752,25 @@ function nomSource(s: Source): string {
     setRechAffiches(RECHERCHE_PAGE);
     setError(null);
     setRechBusy(true);
+    // Terme retenu dès le lancement (pas au succès : un terme peut être long
+    // à revenir et l'utilisateur le relancerait).
+    const terme = rechQuery.trim();
+    if (terme.length >= 2) {
+      setRechRecents((prec) => {
+        const suivant = [terme, ...prec.filter((x) => x !== terme)].slice(0, RECH_RECENTS_MAX);
+        try {
+          window.localStorage.setItem(RECH_RECENTS_KEY, JSON.stringify(suivant));
+        } catch {}
+        return suivant;
+      });
+    }
+    // Restriction de langue : le front nomme les sources, Rust garde
+    // l'intersection avec celles qu'il interrogerait déjà (donc une source
+    // désactivée reste exclue même si elle est nommée).
+    const sourcesDemandees =
+      rechLang === 'all'
+        ? undefined
+        : sourcesActives.filter((s) => s.lang === rechLang).map((s) => s.name);
     try {
       const resume = await invoke<ResumeRecherche>('recherche_globale', {
         id,
@@ -4565,6 +4779,12 @@ function nomSource(s: Source): string {
         // divergence `search` / `latest` sur ce réglage avait déjà coûté une
         // régression (cf. `recherche.rs`). `''` = aucune, jamais un implicite.
         contentRating: rating === 'ALL' ? '' : rating,
+        // **`sourcesDemandees`, pas `sources`** : le paramètre Rust est
+        // `sources_demandees`, et Tauri ignore silencieusement une clé qui ne
+        // correspond à aucun paramètre. Mesuré le 2026-12-19 : avec `sources`,
+        // un filtre sur une langue laissait interroger les 272 sources de la
+        // liste active, et l'utilisateur voyait des résultats d'autres sources.
+        sourcesDemandees: sourcesDemandees,
       });
       // Une passe remplacée pendant l'attente ne doit rien écrire : son
       // résumé appartiendrait à la recherche que l'utilisateur vient de
@@ -4617,6 +4837,85 @@ function nomSource(s: Source): string {
       else next.add(url);
       return next;
     });
+  }
+
+  /** Charge l'état « lu » de la fiche ouverte.
+   *
+   *  Séparé du chargement des chapitres, et silencieux en échec : une liste de
+   *  lus absente n'empêche pas d'afficher la fiche, elle prive seulement du
+   *  marqueur. La garde de génération compare la fiche à celle qui est ouverte
+   *  au moment de la réponse : ouvrir une autre série entre-temps ne doit pas
+   *  peindre ses chapitres lus sur la nouvelle. */
+  function chargerLus(m: Manga, cleFiche: string) {
+    void invoke<string[]>('list_read_chapters', { source: m.source, mangaUrl: m.url })
+      .then((urls) => {
+        if (ficheOuverte.current === cleFiche) setLus(new Set(urls));
+      })
+      .catch(() => {
+        if (ficheOuverte.current === cleFiche) setLus(new Set());
+      });
+  }
+
+  /** Retient le total de chapitres de la série sur son favori, pour le
+   *  compteur « X/Y » de la bibliothèque. Sans effet si elle n'est pas
+   *  favorite (le cœur le sait), donc aucun test n'est nécessaire ici. */
+  function noterTotalChapitres(m: Manga, total: number) {
+    if (total <= 0) return;
+    void invoke('note_chapters_total', {
+      source: m.source,
+      mangaUrl: m.url,
+      total,
+    }).catch(() => {});
+  }
+
+  /** Marque ou démarque un chapitre lu. Optimiste, puis annulé si la base
+   *  refuse : l'écran ne doit pas afficher un état que rien n'a enregistré. */
+  async function toggleLu(url: string) {
+    const m = openManga;
+    if (!m) return;
+    const cible = !lus.has(url);
+    setLus((prev) => {
+      const next = new Set(prev);
+      if (cible) next.add(url);
+      else next.delete(url);
+      return next;
+    });
+    try {
+      await invoke('set_chapter_read', {
+        source: m.source,
+        mangaUrl: m.url,
+        chapterUrl: url,
+        read: cible,
+      });
+    } catch (e) {
+      setLus((prev) => {
+        const next = new Set(prev);
+        if (cible) next.delete(url);
+        else next.add(url);
+        return next;
+      });
+      setError(t('erreur.chapitre.lu', { raison: String(e) }));
+    }
+  }
+
+  /** Marque tous les chapitres de la fiche lus, ou aucun. */
+  async function marquerToutLu(read: boolean) {
+    const m = openManga;
+    if (!m || chapters.length === 0) return;
+    const avant = lus;
+    const urls = chapters.map((c) => c.url);
+    setLus(read ? new Set(urls) : new Set());
+    try {
+      await invoke('mark_chapters_read', {
+        source: m.source,
+        mangaUrl: m.url,
+        chapterUrls: urls,
+        read,
+      });
+    } catch (e) {
+      setLus(avant);
+      setError(t('erreur.chapitre.lu', { raison: String(e) }));
+    }
   }
 
   /** Sélection en masse. Cocher 286 chapitres un par un n'est pas tenable :
@@ -4679,6 +4978,8 @@ function nomSource(s: Source): string {
   // téléchargement unitaire : `lotActif` n'est vrai que pendant un lot.
   function compterLot(echec: boolean) {
     if (!lotActif.current) return;
+    lotBilan.current.done += 1;
+    if (echec) lotBilan.current.failed += 1;
     setLotChapitres((prev) =>
       prev ? { ...prev, done: prev.done + 1, failed: prev.failed + (echec ? 1 : 0) } : prev,
     );
@@ -4696,7 +4997,12 @@ function nomSource(s: Source): string {
     try {
       const file = await fetchOneChapter(source, manga, c, chapters.length);
       compterLot(false);
-      setNotice(t('notice.telecharge', { f: cheminLisible(file) }));
+      // Un toast par chapitre inondait l'écran sur un lot de 45 : pendant un
+      // lot, le bilan part une seule fois, à la fin de la file (dans le
+      // `finally`), et la progression vit dans la barre du lot.
+      if (!lotActif.current) {
+        setNotice(t('notice.telecharge', { f: cheminLisible(file) }));
+      }
       refreshDownloads();
     } catch (e) {
       compterLot(true);
@@ -4715,6 +5021,16 @@ function nomSource(s: Source): string {
         void runDownload(suivant);
       } else {
         setQueueCount(0);
+        // Fin de la file : c'est ici que le lot se termine, pas dans la boucle
+        // qui l'a lancé (elle n'a fait qu'empiler les chapitres).
+        if (lotActif.current) {
+          const { done, failed } = lotBilan.current;
+          setNotice(
+            failed > 0
+              ? t('notice.lot.echecs', { n: done, e: failed })
+              : t('notice.lot', { n: done }),
+          );
+        }
         lotActif.current = false;
       }
     }
@@ -4746,6 +5062,7 @@ function nomSource(s: Source): string {
     // Le lot se compte en chapitres : c'est ce que l'utilisateur a demandé,
     // et la page d'un chapitre ne dit rien des 44 autres.
     lotActif.current = true;
+    lotBilan.current = { done: 0, failed: 0 };
     setLotChapitres({
       source,
       url: manga.url,
@@ -4912,7 +5229,7 @@ function nomSource(s: Source): string {
         patch({ state: 'pause' });
         return;
       }
-      patch({ state: 'téléchargement' });
+      patch({ state: 'téléchargement', current: t('telechargements.etape.liste') });
 
       let list: Chapter[] = [];
       try {
@@ -4923,13 +5240,13 @@ function nomSource(s: Source): string {
         });
         list = r.chapters ?? [];
       } catch (e) {
-        patch({ state: 'erreur', current: describeError(String(e), m.source, t) });
+        patch({ state: 'erreur', current: '', raison: describeError(String(e), m.source, t) });
         return;
       }
-      patch({ total: list.length });
 
       let todo: Chapter[] = list;
       try {
+        patch({ current: t('telechargements.etape.fichiers') });
         await invoke('clean_partials', { source: m.source, title: m.title });
         const missingUrls = await invoke<string[]>('missing_chapters', {
           source: m.source,
@@ -4943,7 +5260,9 @@ function nomSource(s: Source): string {
         todo = list;
       }
       const skipped = list.length - todo.length;
-      patch({ skipped });
+      // Le total n'est posé qu'une fois tout connu : tant qu'il vaut 0, la ligne
+      // affiche l'étape en cours au lieu d'un compteur vide.
+      patch({ total: list.length, skipped, current: '' });
 
       // Le chapitre en cours de lecture passe devant : c'est celui qu'on veut
       // ouvrir, pas le plus récent de la source. Mesuré le 2026-11-02 — sur un
@@ -4983,6 +5302,11 @@ function nomSource(s: Source): string {
           chapitreEnEchec = chapterLabel(c);
         }
         patch({ done, failed, current: chapterLabel(c) });
+        // La carte du webtoon sur l'écran Téléchargements suit chaque chapitre
+        // écrit, pas seulement la fin de la file : pendant une file de 45
+        // chapitres, la liste restait figée des minutes et semblait ne rien
+        // télécharger. Sans squelette (cf. `refreshDownloads`).
+        refreshDownloads();
       }
       patch({
         done,
@@ -5409,13 +5733,21 @@ function nomSource(s: Source): string {
     // La fiche s'ouvre aussi sans passer par la grille de sa source (accueil,
     // Mes Lectures, découverte) : sans ce chargement, « retour à la source »
     // affichait une page vide (signalé le 2026-12-19). Une grille déjà chargée
-    // pour cette source n'est pas redemandée.
-    if (source && grilleSource.current !== source.name) void loadSource(source);
+    // pour cette source n'est pas redemandée — mais une grille **vide** ne
+    // compte pas comme chargée : un échec réseau laisse le marqueur posé et la
+    // liste vide, et croire l'inverse afficherait un écran sans webtoon.
+    if (source && (grilleSource.current !== source.name || latest.length === 0)) {
+      void loadSource(source);
+    }
   }
 
   function backToCatalog() {
     setSelected(null);
     setLatest([]);
+    // Le marqueur de grille chargée suit la liste : la laisser à l'ancien nom
+    // ferait croire à `backToSource` que la grille est encore là alors qu'elle
+    // vient d'être vidée (mesuré le 2026-12-19 : retour à la source → 0 webtoon).
+    grilleSource.current = null;
     setOpenManga(null);
     setChapters([]);
     setChapterLimit(CHAPTER_PAGE);
@@ -5501,6 +5833,19 @@ function mangaDepuisHistorique(h: HistoryItem): Manga {
     coverUrl: h.cover_url,
     coverToken: h.cover_token,
     contentRating: h.content_rating,
+  };
+}
+
+/** Un favori se comporte comme un manga : même source, même URL, même
+ *  couverture (le jeton, jamais l'URL distante). */
+function mangaDepuisFavori(f: Favorite): Manga {
+  return {
+    url: f.manga_url,
+    title: f.title,
+    source: f.source,
+    coverUrl: f.cover_url,
+    coverToken: f.cover_token,
+    contentRating: f.content_rating,
   };
 }
 
@@ -5650,6 +5995,10 @@ async function openReaderAt(c: Chapter, startIndex: number, sourceName?: string,
   }
   setReaderLoading(true);
   setError(null);
+  // Toute ouverture de chapitre arrête l'auto-défilement : il reprendrait au
+  // milieu du chapitre suivant, alors que le début se lit depuis le haut.
+  setAutoActif(false);
+  pagesARevalider.current = null;
   try {
     const locales = await invoke<LocalPage[]>('local_chapter_pages', {
       source: src,
@@ -5670,15 +6019,21 @@ async function openReaderAt(c: Chapter, startIndex: number, sourceName?: string,
         pages = pagesEnCache;
         // Mémoire remplie **depuis le cache disque** (pré-chargement d'une
         // session précédente) : ses URL d'images peuvent être périmées côté
-        // CDN, on les revalide pendant que le lecteur s'ouvre. Le lecteur peut
-        // tourner en attendant, c'est le but.
-        if (pagesDuDisque.current.has(clePages)) void rafraichirPages(src, c.url, clePages);
+        // CDN. La revalidation n'est pas lancée tout de suite : `pages
+        // refresh: true` prend le verrou de source et retarderait les images
+        // du chapitre (mesuré le 2026-12-19 : LELSCANVF 1,63 s → 2,94 s). Elle
+        // part dès qu'une image est traitée (`lancerPagesEnAttente`).
+        if (aRevalider(pagesDuDisque.current.get(clePages), 'pages')) {
+          pagesARevalider.current = { src, chapterUrl: c.url, cle: clePages };
+        }
       } else {
         // `pagesDeChapitre` déduplique une requête déjà en vol (pré-chargement
         // de la fiche ou du chapitre suivant) au lieu de la relancer.
         pages = await pagesDeChapitre(src, c.url);
         // Réponse du disque : mêmes URL potentiellement périmées que ci-dessus.
-        if (pagesDuDisque.current.has(clePages)) void rafraichirPages(src, c.url, clePages);
+        if (aRevalider(pagesDuDisque.current.get(clePages), 'pages')) {
+          pagesARevalider.current = { src, chapterUrl: c.url, cle: clePages };
+        }
       }
     }
     if (pages.length === 0) {
@@ -5956,6 +6311,9 @@ useEffect(() => {
 }, [reader, openManga, info, chapters]);
 
 function closeReader() {
+  // Le panneau d'options appartient à la lecture : le rouvrir à la prochaine
+  // sans que l'utilisateur l'ait demandé serait un état qui survit sans raison.
+  setOptionsLecteur(false);
   // Sortir du plein écran AVANT de retirer le lecteur. Mesuré : le plein écran
   // porte sur `.reader`, et supprimer l'élément qui est en plein écran laisse
   // la fenêtre dans un état dégradé — signalé par l'utilisateur : « le plein
@@ -6044,6 +6402,91 @@ function basculerRail() {
     return suivant;
   });
 }
+
+/** Auto-défilement : bascule marche/arrêt (le geste de l'utilisateur l'arrête). */
+function basculerAuto() {
+  setAutoActif((prec) => !prec);
+}
+
+/** Change la vitesse d'auto-défilement et la retient.
+ *
+ *  Une préférence d'affichage, donc `localStorage` (AGENTS.md §6) : la vitesse
+ *  ne change aucune donnée lue par le cœur, seulement le confort de lecture.
+ */
+function changerVitesseAuto(v: number) {
+  setVitesseAuto(v);
+  try {
+    window.localStorage.setItem(AUTO_VITESSE_KEY, String(v));
+  } catch {
+    /* stockage indisponible : la vitesse revient au défaut à la prochaine session */
+  }
+}
+
+/** Change le mode de lecture et le retient (préférence d'affichage). */
+function changerModeLecture(patch: Partial<ModeLecture>) {
+  setModeLecture((prec) => {
+    const suivant = { ...prec, ...patch };
+    try {
+      window.localStorage.setItem(MODE_LECTURE_KEY, ecrireModeLecture(suivant));
+    } catch {
+      /* stockage indisponible : le mode revient au défaut à la prochaine session */
+    }
+    return suivant;
+  });
+  // Revenir à la bande doit la placer sur la page courante : en mode pagé,
+  // rien n'a fait défiler le conteneur, donc il repartirait de 0.
+  if (patch.mode === 'webtoon' && reader) aPositionner.current = reader.index;
+}
+
+// Chapitre ouvert, réduit à la primitive : l'effet ne doit pas dépendre de
+// l'objet `reader`, recréé à chaque rendu.
+const chapitreOuvert = reader?.chapter.url ?? null;
+
+// Défilement automatique de la bande : une image d'animation à la fois, et il
+// s'arrête de lui-même à la fin. La position est relue sur l'élément à chaque
+// image (l'utilisateur peut avoir défilé entre-temps), jamais dans un état
+// intermédiaire.
+useEffect(() => {
+  if (!autoActif || !chapitreOuvert) return;
+  const el = stripRef.current;
+  if (!el) return;
+  let raf = 0;
+  let dernier = performance.now();
+  // Position accumulée localement : `scrollTop` est quantifié au pixel par le
+  // navigateur, donc relire sa valeur à chaque image perd la fraction (mesuré :
+  // à 80 px/s, 1,33 px par image devenaient 1 px, soit 60 px/s effectifs).
+  let y = el.scrollTop;
+  const image = (maintenant: number) => {
+    const dt = maintenant - dernier;
+    dernier = maintenant;
+    // Une navigation manuelle (bouton de page, saut) déplace la bande hors de
+    // cette boucle : on repart de la position réelle au lieu de l'y ramener.
+    if (Math.abs(el.scrollTop - y) > 2) y = el.scrollTop;
+    const r = prochainDefilement(y, el.scrollHeight - el.clientHeight, vitesseAuto, dt);
+    y = r.y;
+    el.scrollTop = y;
+    if (r.fini) {
+      setAutoActif(false);
+      return;
+    }
+    raf = window.requestAnimationFrame(image);
+  };
+  raf = window.requestAnimationFrame(image);
+  // Un geste de l'utilisateur arrête : la molette et le toucher disent « je
+  // veux lire à mon rythme », et se battre contre eux est pire que s'arrêter.
+  // Écouteurs passifs : ils n'empêchent pas le défilement.
+  const arreter = () => setAutoActif(false);
+  el.addEventListener('wheel', arreter, { passive: true });
+  el.addEventListener('touchstart', arreter, { passive: true });
+  return () => {
+    window.cancelAnimationFrame(raf);
+    el.removeEventListener('wheel', arreter);
+    el.removeEventListener('touchstart', arreter);
+  };
+  // `vitesseAuto` relance volontairement l'effet : la vitesse est lue dans la
+  // fermeture de l'image, donc sans relance un changement ne prendrait effet
+  // qu'à la prochaine activation.
+}, [autoActif, vitesseAuto, chapitreOuvert]);
 
 /** Défilement du rail : recalcule la fenêtre de tuiles montées.
  *
@@ -6254,9 +6697,13 @@ const offsetsAvantRef = useRef<readonly number[]>([]);
  */
 useEffect(() => {
   const root = stripRef.current;
-  if (!root || !bandeVirtualisable) return;
+  // La référence se met à jour **même hors virtualisation** : sinon la
+  // première correction après le basculement comparait les offsets du jour au
+  // relevé d'avant le chapitre, et déplaçait la bande d'autant (le saut
+  // signalé « quand on peut afficher les images »).
   const avant = offsetsAvantRef.current;
   offsetsAvantRef.current = offsets;
+  if (!root || !bandeVirtualisable) return;
   if (avant.length === 0) return;
   const y = decalageAncrage(avant, offsets, root.scrollTop);
   if (y === null) return;
@@ -6365,9 +6812,13 @@ useEffect(() => {
 const railFenetre = useMemo(() => {
   const n = pagesBande.length;
   if (!railOuvert || n === 0) return [];
-  const debut = Math.max(0, Math.min(n - 1, Math.floor(railTop / RAIL_PAS) - 2));
-  const visibles = Math.ceil(railHauteur / RAIL_PAS) + 4;
-  const fin = Math.min(n, debut + Math.max(6, visibles));
+  // En rangées de RAIL_COLONNES : la fenêtre se calcule en rangées puis se
+  // convertit en indices. La marge (−2 rangées au-dessus, +6 en dessous) reste
+  // plus large que le seuil de 60 px du gestionnaire de défilement.
+  const rangee = Math.max(0, Math.floor(railTop / RAIL_PAS) - 2);
+  const debut = Math.min(n - 1, rangee * RAIL_COLONNES);
+  const rangees = Math.ceil(railHauteur / RAIL_PAS) + 6;
+  const fin = Math.min(n, debut + Math.max(8, rangees * RAIL_COLONNES));
   const r: number[] = [];
   for (let i = debut; i < fin; i += 1) r.push(i);
   return r;
@@ -6415,7 +6866,9 @@ useEffect(() => {
   if (!railOuvert || indexLecture === undefined) return;
   const rail = railRef.current;
   if (!rail) return;
-  const haut = indexLecture * RAIL_PAS;
+  // La tuile active vit dans une rangée de RAIL_COLONNES : sa position
+  // verticale est celle de sa rangée, pas de son index.
+  const haut = Math.floor(indexLecture / RAIL_COLONNES) * RAIL_PAS;
   const bas = haut + RAIL_TUILE_H;
   if (haut < rail.scrollTop) {
     rail.scrollTop = Math.max(0, haut - RAIL_ECART);
@@ -6464,7 +6917,10 @@ function onScrollBande() {
   const y = root.scrollTop;
   if (Math.abs(y - dernierScroll.current) < 40) return; // seuil : évite un rendu par pixel
   dernierScroll.current = y;
-  // Un vrai défilement range les outils : ils reviennent au clic.
+  // Un vrai défilement range les outils : ils reviennent au clic. Cela vaut
+  // aussi pendant l'auto-défilement (demandé le 2026-12-19) : le rythme de
+  // lecture ne doit pas être gêné par une barre permanente, et un clic dans la
+  // zone de lecture la ramène le temps de mettre en pause.
   setDockLecteur(false);
   if (!enAttente.current) {
     enAttente.current = true;
@@ -6622,6 +7078,12 @@ useEffect(() => {
   const onKey = (e: KeyboardEvent) => {
     const last = reader ? reader.pages.length - 1 : 0;
     if (e.key === 'Escape') {
+      // Le panneau d'options est par-dessus le lecteur : Échap le ferme
+      // d'abord, comme il sort du plein écran avant de fermer.
+      if (optionsLecteur) {
+        setOptionsLecteur(false);
+        return;
+      }
       // En plein écran, `Échap` doit d'abord sortir du plein écran : fermer le
       // lecteur d'un coup est exactement ce que l'utilisateur ne cherche pas,
       // et il perdrait sa page. Mesuré avant correction : un seul `Échap`
@@ -6646,20 +7108,26 @@ useEffect(() => {
     // c'est ce que les boutons `←`/`→` de la barre font aussi.
     const strip = stripRef.current;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
+      // En mode pagé il n'y a pas de bande à faire défiler : la touche reste
+      // au navigateur plutôt que d'être avalée pour rien.
       if (!strip) return;
+      e.preventDefault();
       const pas = pasDeDefilement(strip.clientHeight);
       strip.scrollBy({ top: e.key === 'ArrowDown' ? pas : -pas });
       return;
     }
-    const forward = ['ArrowRight', 'PageDown', ' '];
-    const back = ['ArrowLeft', 'PageUp'];
+    // En RTL, la flèche gauche AVANCE : c'est le sens de lecture du manga, et
+    // les libellés des boutons du dock suivent la même règle.
+    const rtl = modeLecture.mode === 'page' && modeLecture.sens === 'rtl';
+    const pasPage = pasNavigation(modeLecture);
+    const forward = rtl ? ['ArrowLeft', 'PageDown', ' '] : ['ArrowRight', 'PageDown', ' '];
+    const back = rtl ? ['ArrowRight', 'PageUp'] : ['ArrowLeft', 'PageUp'];
     if (forward.includes(e.key)) {
       e.preventDefault();
-      scrollToPage(Math.min(last, reader!.index + 1));
+      scrollToPage(Math.min(last, reader!.index + pasPage));
     } else if (back.includes(e.key)) {
       e.preventDefault();
-      scrollToPage(Math.max(0, reader!.index - 1));
+      scrollToPage(Math.max(0, reader!.index - pasPage));
     } else if (e.key === 'Home') {
       e.preventDefault();
       scrollToPage(0);
@@ -6683,8 +7151,9 @@ useEffect(() => {
   window.addEventListener('keydown', onKey);
   return () => window.removeEventListener('keydown', onKey);
   // `scrollToPage` est redéfinie à chaque rendu ; l'inclure rebouclerait
-  // l'écouteur sur chaque changement d'état du lecteur.
-}, [reader]);
+  // l'écouteur sur chaque changement d'état du lecteur. Les primitives du mode
+  // de lecture, elles, doivent y être : le gestionnaire lit le sens et le pas.
+}, [reader, modeLecture.mode, modeLecture.sens, modeLecture.double, optionsLecteur]);
 
   // ---------- Vue : Réglages ----------
   // Chaque vue s'affiche par un `return` conditionnel. Le lecteur doit donc
@@ -7081,6 +7550,17 @@ useEffect(() => {
                 />
               </label>
 
+              <label className="switch-row">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={plan.auto_download}
+                  onChange={(e) => void majPlan({ autoDownload: e.target.checked })}
+                />
+                <span>{t('plan.auto.telecharger')}</span>
+              </label>
+              <p className="muted">{t('plan.auto.note')}</p>
+
               {planErreur && <p className="error">{planErreur}</p>}
               <p className="muted">{t('plan.note')}</p>
             </>
@@ -7446,6 +7926,20 @@ useEffect(() => {
             >
               {importPersoEnCours ? t('sources.perso.en.cours') : t('sources.perso.importer')}
             </button>
+            {/* L'exemple s'enregistre où l'utilisateur veut : il peut le lire,
+                le modifier, ou le donner à une IA pour en écrire un autre. */}
+            <button
+              className="btn btn-ghost"
+              onClick={() => {
+                void invoke<string | null>('enregistrer_exemple_source')
+                  .then((chemin) => {
+                    if (chemin) setNotice(t('sources.perso.exemple.ok', { chemin: cheminLisible(chemin) }));
+                  })
+                  .catch((e) => setError(String(e)));
+              }}
+            >
+              {t('sources.perso.exemple')}
+            </button>
           </div>
           {sourcesPerso.length === 0 ? (
             <p className="muted">{t('sources.perso.vide')}</p>
@@ -7512,6 +8006,20 @@ useEffect(() => {
         <section className="panel" id={ancreSection('accueil')} hidden={sectionActive !== 'accueil'}>
           <h2>{t('accueil.reglages.titre')}</h2>
           <p className="muted">{t('accueil.reglages.note')}</p>
+          <label className="switch-row">
+            <input
+              type="checkbox"
+              checked={persoAccueil}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setPersoAccueil(v);
+                try {
+                  window.localStorage.setItem(ACCUEIL_PERSO_KEY, v ? '1' : '0');
+                } catch {}
+              }}
+            />
+            <span>{t('accueil.reglages.perso')}</span>
+          </label>
           {/* Deux actions explicites en plus des chips : tout couper (la
               découverte reste alors vide, avec son message) et tout remettre
               (`null`, la clé est retirée). Une sélection vide est une valeur
@@ -7579,24 +8087,86 @@ useEffect(() => {
     );
   }
 
-  // ---------- Vue : Mes Lectures (2026-12-18) ----------
-  // Historique et signets, repris tels quels de l'accueil : même rendu, un
-  // écran dédié. L'état vide n'apparaît qu'une fois la base lue — annoncer
-  // « aucune lecture » pendant les 295 ms mesurés du squelette contredit le
-  // contenu qui arrive juste après.
-  if (tab === 'lectures' && !reader) {
+  // ---------- Vue : Ma collection (favoris, historique, signets) ----------
+  // Trois listes de l'utilisateur sous une seule entrée : « Bibliothèque » et
+  // « Mes Lectures » montraient la même carte et se lisaient comme deux fois
+  // le même écran (constaté le 2026-12-19).
+  if (tab === 'lectures' && !reader && !openManga) {
+    // Terme de recherche de la collection, et prédicat partagé par les trois
+    // sous-vues : un seul champ, un seul comportement.
+    const q = collectionQuery.trim().toLowerCase();
+    const correspond = (...champs: (string | null | undefined)[]) =>
+      q === '' || champs.some((c) => (c ?? '').toLowerCase().includes(q));
+    // Favoris de la sous-vue, filtrés par catégorie et recherche puis triés.
+    const favorisAffiches = favorites
+      .filter(
+        (f) =>
+          (biblioCat === 'all'
+            ? true
+            : biblioCat === 'none'
+              ? f.category_id === null
+              : f.category_id === biblioCat) &&
+          correspond(
+            f.title,
+            nomSourceParNom(f.source),
+            categories.find((c) => c.id === f.category_id)?.name,
+          ),
+      )
+      .sort((a, b) =>
+        biblioTri === 'az'
+          ? a.title.localeCompare(b.title)
+          : biblioTri === 'za'
+            ? b.title.localeCompare(a.title)
+            : b.added_at - a.added_at,
+      );
+    const historiqueAffiche = recent.filter((h) =>
+      correspond(h.title, h.source, h.chapter_title),
+    );
+    const signetsAffiches = signets.filter((b) =>
+      correspond(b.title, b.source, b.chapter_title),
+    );
     return (
       <main>
         <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
         <header className="page-head">
-          <h1>{t('nav.mesLectures')}</h1>
+          <h1>{t('nav.collection')}</h1>
           <span className="sub">{t('lectures.sous.titre')}</span>
         </header>
 
         {error && <p className="error">{error}</p>}
 
         <div className="band">
-          {t('lectures.encours')}
+          <div className="seg" role="group" aria-label={t('collection.vues')}>
+            <button
+              className="seg-btn"
+              aria-pressed={sousVueCollection === 'favoris'}
+              onClick={() => setSousVueCollection('favoris')}
+            >
+              {t('collection.favoris')} · {favorites.length}
+            </button>
+            <button
+              className="seg-btn"
+              aria-pressed={sousVueCollection === 'historique'}
+              onClick={() => setSousVueCollection('historique')}
+            >
+              {t('collection.historique')} · {recent.length}
+            </button>
+            <button
+              className="seg-btn"
+              aria-pressed={sousVueCollection === 'signets'}
+              onClick={() => setSousVueCollection('signets')}
+            >
+              {t('collection.signets')} · {signets.length}
+            </button>
+          </div>
+          <input
+            className="search"
+            type="search"
+            aria-label={t('collection.rechercher')}
+            placeholder={t('collection.rechercher')}
+            value={collectionQuery}
+            onChange={(e) => setCollectionQuery(e.target.value)}
+          />
           <label className="recent-toggle" title={t('accueil.incognito.note')}>
             <input
               type="checkbox"
@@ -7613,9 +8183,8 @@ useEffect(() => {
             />
             <span>{t('accueil.incognito')}</span>
           </label>
-          {/* Vider l'historique vivait sur l'accueil avant qu'il ne garde que
-              la découverte : il suit les lectures ici, où elles s'affichent. */}
-          {recent.length > 0 && (
+          {/* Vider l'historique suit l'historique, qui a sa sous-vue. */}
+          {sousVueCollection === 'historique' && recent.length > 0 && (
             <button
               className="btn btn-ghost"
               onClick={() => {
@@ -7629,7 +8198,156 @@ useEffect(() => {
           )}
         </div>
 
-        {shelfCharge ? (
+        {sousVueCollection === 'favoris' && (
+          <>
+            <div className="chips" role="group" aria-label={t('biblio.filtre')}>
+              <button
+                className="chip"
+                aria-pressed={biblioCat === 'all'}
+                onClick={() => setBiblioCat('all')}
+              >
+                {t('biblio.toutes')}
+              </button>
+              {categories.map((c) => (
+                <button
+                  key={c.id}
+                  className="chip"
+                  aria-pressed={biblioCat === c.id}
+                  onClick={() => setBiblioCat(c.id)}
+                >
+                  <span
+                    className="cat-dot"
+                    style={{ background: couleurCategorie(c.color) }}
+                    aria-hidden="true"
+                  />
+                  {c.name}
+                </button>
+              ))}
+              <button
+                className="chip"
+                aria-pressed={biblioCat === 'none'}
+                onClick={() => setBiblioCat('none')}
+              >
+                {t('fiche.sans.categorie')}
+              </button>
+            </div>
+
+            <div className="select-bar">
+              <label className="muted" htmlFor="biblio-tri">
+                {t('tri.titre')}
+              </label>
+              <select
+                id="biblio-tri"
+                value={biblioTri}
+                onChange={(e) => setBiblioTri(e.target.value as 'recent' | 'az' | 'za')}
+              >
+                <option value="recent">{t('tri.recent')}</option>
+                <option value="az">{t('tri.az')}</option>
+                <option value="za">{t('tri.za')}</option>
+              </select>
+            </div>
+
+            {shelfCharge ? (
+              <div className="manga-grid" aria-busy="true" aria-label={t('accueil.chargement')}>
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div className="manga squelette-carte" key={i} aria-hidden="true">
+                    <div className="manga-open">
+                      <span className="cover">
+                        <span className="thumb" />
+                      </span>
+                      <span className="label" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : favorisAffiches.length === 0 && q !== '' ? (
+              <p className="muted">
+                {t('collection.recherche.vide', { q: collectionQuery.trim() })}
+              </p>
+            ) : favorisAffiches.length === 0 ? (
+              <div className="empty">
+                <p className="empty-title">
+                  {favorites.length === 0 ? t('biblio.vide.titre') : t('biblio.vide.filtre')}
+                </p>
+                <p className="muted">
+                  {favorites.length === 0 ? t('biblio.vide.note') : t('biblio.vide.filtre.note')}
+                </p>
+                <button className="btn btn-primary" onClick={() => goTab('catalog')}>
+                  {t('biblio.explorer')}
+                </button>
+              </div>
+            ) : (
+              <div className="dl-grid">
+                {favorisAffiches.map((f) => {
+                  const m = mangaDepuisFavori(f);
+                  // Reprise : le favori n'a pas d'historique à lui, mais
+                  // `list_recent` en garde un par série. S'il existe et qu'il a
+                  // un chapitre, « Reprendre » rouvre exactement là où on
+                  // s'était arrêté ; sinon la carte ouvre la fiche.
+                  const reprise = recent.find(
+                    (h) => h.source === f.source && h.manga_url === f.manga_url,
+                  );
+                  const categorie = categories.find((c) => c.id === f.category_id);
+                  return (
+                    <article className="dl-card ouvrable" key={`${f.source}|${f.manga_url}`}>
+                      <Vignette jeton={f.cover_token} titre={f.title} />
+                      <div className="dl-body">
+                        <h3 className="dl-title">{f.title}</h3>
+                        <span className="muted dl-meta">
+                          {nomSourceParNom(f.source)}
+                          {categorie ? ` · ${categorie.name}` : ''}
+                        </span>
+                        {f.chapters_total > 0 && (
+                          <span className="muted dl-meta">
+                            {t('biblio.avancement', {
+                              n: f.chapters_read,
+                              total: f.chapters_total,
+                            })}
+                          </span>
+                        )}
+                        <div className="dl-actions">
+                          {reprise?.chapter_url ? (
+                            <button
+                              className="btn btn-primary"
+                              disabled={readerLoading}
+                              onClick={() => void resumeReading(reprise)}
+                            >
+                              {readerLoading ? t('accueil.ouverture') : t('accueil.reprendre')}
+                            </button>
+                          ) : (
+                            <button
+                              className="btn btn-primary"
+                              disabled={readerLoading}
+                              onClick={() => void loadChapters(m)}
+                            >
+                              {t('biblio.chapitres')}
+                            </button>
+                          )}
+                          <button
+                            className="btn btn-ghost"
+                            aria-label={t('biblio.retirer.titre', { titre: f.title })}
+                            title={t('biblio.retirer.titre', { titre: f.title })}
+                            onClick={() => void toggleFavorite(m)}
+                          >
+                            {t('accueil.retirer')}
+                          </button>
+                        </div>
+                      </div>
+                      <button
+                        className="dl-open"
+                        aria-label={t('accueil.fiche.titre', { titre: f.title })}
+                        title={t('accueil.fiche.titre', { titre: f.title })}
+                        onClick={() => void loadChapters(m)}
+                      />
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {sousVueCollection === 'historique' && (shelfCharge ? (
           <div className="manga-grid" aria-busy="true" aria-label={t('accueil.chargement')}>
             {Array.from({ length: 6 }).map((_, i) => (
               <div className="manga squelette-carte" key={i} aria-hidden="true">
@@ -7642,7 +8360,7 @@ useEffect(() => {
               </div>
             ))}
           </div>
-        ) : recent.length === 0 && signets.length === 0 ? (
+        ) : recent.length === 0 ? (
           <div className="empty">
             <p className="empty-title">{t('lectures.vide.titre')}</p>
             <p className="muted">{t('lectures.vide.note')}</p>
@@ -7650,9 +8368,13 @@ useEffect(() => {
               {t('lectures.explorer')}
             </button>
           </div>
-        ) : recent.length === 0 ? null : (
+        ) : historiqueAffiche.length === 0 ? (
+          <p className="muted">
+            {t('collection.recherche.vide', { q: collectionQuery.trim() })}
+          </p>
+        ) : (
           <div className="dl-grid">
-            {recent.map((h) => (
+            {historiqueAffiche.map((h) => (
               <article className="dl-card ouvrable" key={`${h.source}|${h.manga_url}`}>
                 <Vignette jeton={h.cover_token} titre={h.title} />
                 <div className="dl-body">
@@ -7702,21 +8424,22 @@ useEffect(() => {
               </article>
             ))}
           </div>
-        )}
+        ))}
 
-        {signets.length > 0 && (
+        {sousVueCollection === 'signets' && (
           <>
-            <div className="band">
-              {t('accueil.vos.signets')}
-              <span className="muted">
-                {t('accueil.pages.marquees', {
-                  n: signets.length,
-                  s: signets.length > 1 ? 's' : '',
-                })}
-              </span>
-            </div>
+            {signets.length === 0 ? (
+              <div className="empty">
+                <p className="empty-title">{t('collection.signets.vide')}</p>
+                <p className="muted">{t('collection.signets.vide.note')}</p>
+              </div>
+            ) : signetsAffiches.length === 0 ? (
+              <p className="muted">
+                {t('collection.recherche.vide', { q: collectionQuery.trim() })}
+              </p>
+            ) : (
             <div className="bm-list">
-              {signets.map((b) => (
+              {signetsAffiches.map((b) => (
                 <div
                   className="bm"
                   key={`${b.source}|${b.manga_url}|${b.chapter_url}|${b.page_index}`}
@@ -7762,11 +8485,13 @@ useEffect(() => {
                 </div>
               ))}
             </div>
+            )}
           </>
         )}
       </main>
     );
   }
+
 
   // ---------- Vue : Téléchargements ----------
   if (tab === 'downloads' && !reader) {
@@ -7920,7 +8645,15 @@ useEffect(() => {
             )}
             <div className="queue-list">
               {queue.map((q) => {
-                const pct = q.total > 0 ? Math.round(((q.done + q.skipped) / q.total) * 100) : 0;
+                // La barre avance AUSSI dans le chapitre courant : sans sa
+                // fraction de pages, elle saute d'un cran par chapitre et
+                // semble figée pendant des minutes sur un gros volume.
+                const enCours = progressParSource.get(q.source);
+                const fraction = enCours && enCours.total > 0 ? enCours.page / enCours.total : 0;
+                const pct =
+                  q.total > 0
+                    ? Math.min(100, Math.round(((q.done + q.skipped + fraction) / q.total) * 100))
+                    : 0;
                 return (
                   <div className="queue-row" key={q.key}>
                     <div className="queue-head">
@@ -7942,7 +8675,9 @@ useEffect(() => {
                               : 'telechargements.chapitres.compte',
                             { n: q.done + q.skipped, total: q.total },
                           )}${q.skipped > 0 ? ` (${q.skipped} ${t('telechargements.deja.la')})` : ''}${q.failed > 0 ? ` · ${q.failed} ${t('telechargements.en.echec')}` : ''}`
-                        : 'préparation…'}
+                        : q.current
+                          ? q.current
+                          : t('telechargements.preparation')}
                       {/* Le compteur de chapitres dit ce qui est **fini** ; le
                           nom du chapitre en cours dit seulement sur quoi la
                           file travaille. Les pages ne sont plus affichées ici :
@@ -7950,8 +8685,15 @@ useEffect(() => {
                           (ligne de file + paragraphe en dessous) et ne disent
                           rien sur l'avancement d'un lot de 45 chapitres. */}
                       {q.state === 'téléchargement'
-                        ? progressParSource.get(q.source)?.chapter
-                          ? ` · ${progressParSource.get(q.source)!.chapter}`
+                        ? enCours?.chapter
+                          ? ` · ${enCours.chapter}${
+                              enCours.total > 0
+                                ? ` · ${t('telechargements.pages.compte', {
+                                    n: enCours.page,
+                                    total: enCours.total,
+                                  })}`
+                                : ''
+                            }`
                           : ''
                         : q.current
                           ? ` · ${q.current}`
@@ -7986,7 +8728,13 @@ useEffect(() => {
             ))}
           </div>
         ) : library.length === 0 ? (
-          <p className="muted">{t('telechargements.aucun')}</p>
+          <div className="empty">
+            <p className="empty-title">{t('telechargements.vide.titre')}</p>
+            <p className="muted">{t('telechargements.vide.note')}</p>
+            <button className="btn btn-primary" onClick={() => goTab('catalog')}>
+              {t('lectures.explorer')}
+            </button>
+          </div>
         ) : (
           <>
             <section className="dl-stats" aria-label={t('telechargements.recap')}>
@@ -8213,6 +8961,21 @@ if (reader) {
     const { pages, index, chapter } = reader;
     // Signet présent sur la page affichée : l'état du bouton du lecteur.
     const marque = pageMarquee();
+    // Voisins dans l'ordre de `chapters` : exactement la borne des raccourcis
+    // N (suivant = index + 1) et P (précédent = index - 1), pour que les
+    // flèches du dock et le clavier ne puissent pas diverger.
+    const indexChapitre = chapters.findIndex((c) => c.url === chapter.url);
+    const chapitrePrecedent = indexChapitre > 0 ? chapters[indexChapitre - 1] : null;
+    const chapitreSuivant =
+      indexChapitre >= 0 && indexChapitre < chapters.length - 1
+        ? chapters[indexChapitre + 1]
+        : null;
+    // Position 1-based dans la série (0 = inconnue) : c'est ce que l'utilisateur
+    // veut lire, « chapitre 3 sur 12 », pas seulement le titre du sélecteur.
+    const positionChapitre = indexChapitre + 1;
+    // Pages montrées en mode pagé (une, ou deux en double page).
+    const afficheesPage = pagesAfficheesMode(index, pages.length, modeLecture);
+    const pasPage = pasNavigation(modeLecture);
     return (
       <main
         className="reader pleine-largeur"
@@ -8230,6 +8993,18 @@ if (reader) {
           horsLigne={reader.horsLigne ?? false}
           chapter={chapter}
           chapters={chapters}
+          chapitrePrecedent={chapitrePrecedent}
+          chapitreSuivant={chapitreSuivant}
+          positionChapitre={positionChapitre}
+          modeLecture={modeLecture}
+          changerModeLecture={changerModeLecture}
+          pasPage={pasPage}
+          optionsOuvertes={optionsLecteur}
+          basculerOptions={() => setOptionsLecteur((v) => !v)}
+          autoActif={autoActif}
+          basculerAuto={basculerAuto}
+          vitesseAuto={vitesseAuto}
+          changerVitesseAuto={changerVitesseAuto}
           chapterLabel={chapterLabel}
           index={index}
           totalPages={pages.length}
@@ -8267,38 +9042,56 @@ if (reader) {
           />
         </div>
 
-        <LecteurBande
-          pages={pages}
-          largeurImage={largeurImage}
-          hauteurs={hauteurs}
-          offsets={offsets}
-          dimsPages={dimsPages}
-          bandeVirtualisable={bandeVirtualisable}
-          bandeHauteur={bandeHauteur}
-          fenetre={fenetre}
-          admisAffiches={admisAffiches}
-          pagesDecodees={pagesDecodees}
-          pagesEnErreur={pagesEnErreur}
-          index={index}
-          reprisePages={reprisePages}
-          railOuvert={railOuvert}
-          railFenetre={railFenetre}
-          stripRef={stripRef}
-          railRef={railRef}
-          stripImages={stripImages}
-          observateurBande={observateurBande}
-          setPagesEnErreur={setPagesEnErreur}
-          setPagesDecodees={setPagesDecodees}
-          setAdmis={setAdmis}
-          noterDims={noterDims}
-          pageSrc={pageSrc}
-          changeZoom={changeZoom}
-          zoom={zoom}
-          scrollToPage={scrollToPage}
-          onScrollBande={onScrollBande}
-          onScrollRail={onScrollRail}
-          t={t}
-        />
+        {modeLecture.mode === 'webtoon' ? (
+          <LecteurBande
+            pages={pages}
+            largeurImage={largeurImage}
+            hauteurs={hauteurs}
+            offsets={offsets}
+            dimsPages={dimsPages}
+            bandeVirtualisable={bandeVirtualisable}
+            bandeHauteur={bandeHauteur}
+            fenetre={fenetre}
+            admisAffiches={admisAffiches}
+            pagesDecodees={pagesDecodees}
+            pagesEnErreur={pagesEnErreur}
+            index={index}
+            reprisePages={reprisePages}
+            railOuvert={railOuvert}
+            railFenetre={railFenetre}
+            stripRef={stripRef}
+            railRef={railRef}
+            stripImages={stripImages}
+            observateurBande={observateurBande}
+            setPagesEnErreur={noterPagesEnErreur}
+            setPagesDecodees={setPagesDecodees}
+            setAdmis={setAdmis}
+            noterDims={noterDims}
+            pageSrc={pageSrc}
+            changeZoom={changeZoom}
+            zoom={zoom}
+            scrollToPage={scrollToPage}
+            onScrollBande={onScrollBande}
+            onScrollRail={onScrollRail}
+            chapitreSuivant={chapitreSuivant}
+            ouvrirChapitre={openReader}
+            chapterLabel={chapterLabel}
+            readerLoading={readerLoading}
+            t={t}
+          />
+        ) : (
+          <LecteurPage
+            pages={pages}
+            affichees={afficheesPage}
+            ajustement={modeLecture.ajustement}
+            sens={modeLecture.sens}
+            reprisePages={reprisePages}
+            pageSrc={pageSrc}
+            pagesEnErreur={pagesEnErreur}
+            setPagesEnErreur={noterPagesEnErreur}
+            t={t}
+          />
+        )}
       </main>
     );
   }
@@ -8314,9 +9107,16 @@ if (reader) {
       lotChapitres && lotChapitres.url === openManga.url && lotChapitres.source === openManga.source
         ? lotChapitres
         : null;
+    // Compteur « lus » de la fiche : on ne compte que les chapitres présents
+    // dans la liste actuelle, sinon un chapitre retiré de la source laisserait
+    // un lu fantôme (le Rust borne déjà, ici on veut le même chiffre affiché).
+    const chapitresLus = chapters.reduce((n, c) => (lus.has(c.url) ? n + 1 : n), 0);
+    // La barre du lot avance aussi DANS le chapitre courant : le compteur de
+    // chapitres seul saute d'un cran toutes les minutes et semble figé.
+    const fractionChapitre = progress && progress.total > 0 ? progress.page / progress.total : 0;
     const largeur = lotIci
       ? lotIci.total > 0
-        ? Math.round((lotIci.done / lotIci.total) * 100)
+        ? Math.min(100, Math.round(((lotIci.done + fractionChapitre) / lotIci.total) * 100))
         : 0
       : progress?.done
         ? 100
@@ -8325,6 +9125,15 @@ if (reader) {
     const fiche = info ?? openManga;
     const rows = infoRows(info, t);
     const summary = plainText(info?.description);
+    // Détails chargés mais rien d'exploitable, sur une source scriptée : le
+    // dire. Mesuré le 2026-12-19 sur `custom:rimuscan` (site déménagé) :
+    // description vide, 0 genre, aucune couverture → la fiche n'affichait
+    // rien du tout, ce qui se lit « l'app perd les détails » alors que c'est
+    // la source qui n'en donne plus.
+    const sourcePerso =
+      openManga.source.startsWith('custom:') ||
+      (sources.find((s) => s.name === openManga.source)?.custom ?? false);
+    const sansDetails = !!info && !summary && rows.length === 0 && sourcePerso;
     return (
       <main>
         <AppBar tab={tab} onTab={goTab} />{renderSuperpositions()}
@@ -8457,6 +9266,8 @@ if (reader) {
           </section>
         )}
 
+        {sansDetails && <p className="muted">{t('fiche.sans.details')}</p>}
+
         {error && <p className="error">{error}</p>}
 
         {chapters.length > 0 && (
@@ -8474,6 +9285,8 @@ if (reader) {
               : checked.size === 1
                 ? t('chapitres.compte.selection1', { n: chapters.length, k: checked.size })
                 : t('chapitres.compte.selection', { n: chapters.length, k: checked.size })}
+            {' · '}
+            {t('chapitres.lus', { n: chapitresLus, total: chapters.length })}
           </p>
         )}
 
@@ -8512,6 +9325,22 @@ if (reader) {
               {t('libelle.aucun')}
             </button>
           </div>
+          <div className="pick-bar" role="group" aria-label={t('lia.lecture.rapide')}>
+            <button
+              className="btn btn-ghost"
+              disabled={chapitresLus === chapters.length}
+              onClick={() => void marquerToutLu(true)}
+            >
+              {t('chapitres.tout.lu')}
+            </button>
+            <button
+              className="btn btn-ghost"
+              disabled={chapitresLus === 0}
+              onClick={() => void marquerToutLu(false)}
+            >
+              {t('chapitres.tout.non.lu')}
+            </button>
+          </div>
           <input
             className="search chapter-search"
             type="search"
@@ -8532,7 +9361,7 @@ if (reader) {
                       ? 'telechargements.chapitres.compte1'
                       : 'telechargements.chapitres.compte',
                     { n: lotIci.done, total: lotIci.total },
-                  )}${progress && !progress.done ? ` · ${progress.chapter}` : ''}${
+                  )}${progress && !progress.done ? ` · ${progress.chapter}${progress.total > 0 ? ` · ${t('telechargements.pages.compte', { n: progress.page, total: progress.total })}` : ''}` : ''}${
                     lotIci.failed > 0
                       ? ` · ${lotIci.failed} ${t('telechargements.en.echec')}`
                       : ''
@@ -8586,6 +9415,7 @@ if (reader) {
             {filteredChapters.slice(0, chapterLimit).map((c) => {
               const date = chapterDate(c);
               const on = checked.has(c.url);
+              const lu = lus.has(c.url);
               // **Le chapitre courant est marqué.** Mesuré le 2026-10-09 :
               // aucun marqueur n'existait — ni classe, ni attribut — donc
               // relire la liste ne disait pas où on en était. L'utilisateur
@@ -8598,7 +9428,7 @@ if (reader) {
               const courant = !!progression?.chapter_url && c.url === progression.chapter_url;
               return (
                 <div
-                  className={`chapter-cell${on ? ' on' : ''}${courant ? ' courant' : ''}`}
+                  className={`chapter-cell${on ? ' on' : ''}${courant ? ' courant' : ''}${lu ? ' lu' : ''}`}
                   key={c.url}
                   data-courant={courant ? '' : undefined}
                   // Un survol est un signal d'intention : précharger `pages`
@@ -8664,6 +9494,19 @@ if (reader) {
                         </span>
                       )}
                     </span>
+                  </button>
+                  <button
+                    className={`chapter-lu${lu ? ' on' : ''}`}
+                    onClick={() => void toggleLu(c.url)}
+                    aria-pressed={lu}
+                    aria-label={
+                      lu
+                        ? t('libelle.marquer.non.lu', { chapitre: chapterLabel(c) })
+                        : t('libelle.marquer.lu', { chapitre: chapterLabel(c) })
+                    }
+                    title={lu ? t('libelle.non.lu') : t('libelle.lu')}
+                  >
+                    {lu ? '✓' : '○'}
                   </button>
                   <button
                     className="chapter-dl"
@@ -9346,12 +10189,40 @@ if (reader) {
             t('catalogue.recherche.lancer')
           )}
         </button>
+        {/* Langue des sources interrogées : le filtre se fait sur la liste
+            réellement active, et Rust garde l'intersection. */}
+        <select
+          aria-label={t('catalogue.recherche.langue')}
+          title={t('catalogue.recherche.langue')}
+          value={rechLang}
+          onChange={(e) => setRechLang(e.target.value)}
+        >
+          <option value="all">{t('catalogue.recherche.toutes.langues')}</option>
+          {/* `langs` commence par « all » (il sert aussi aux puces du
+              catalogue) : le retenter ici affichait deux fois la même option. */}
+          {langs
+            .filter((code) => code !== 'all')
+            .map((code) => (
+              <option key={code} value={code}>
+                {code.toUpperCase()}
+              </option>
+            ))}
+        </select>
         {rechActif && (
           <button className="btn btn-ghost" onClick={effacerRecherche}>
             {t('catalogue.recherche.effacer')}
           </button>
         )}
         </div>
+        {rechRecents.length > 0 && (
+          <div className="chips" role="group" aria-label={t('catalogue.recherche.recents')}>
+            {rechRecents.map((terme) => (
+              <button key={terme} className="chip" onClick={() => setRechQuery(terme)}>
+                {terme}
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {rechActif ? (

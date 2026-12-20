@@ -666,6 +666,225 @@ main select option {
   color: var(--text);
 }
 
+/* ---------------- Sélecteurs personnalisables ----------------
+   Demandé le 2026-12-19 : la **liste ouverte** gardait le dessin de Windows
+   (fond blanc, surlignage bleu) alors que le contrôle fermé était déjà au
+   thème. Mesuré : WebView2 159 = Chromium 159, qui implémente
+   `appearance: base-select` (Chromium ≥ 135) ; `::picker(select)` permet
+   alors de peindre la liste elle-même, options comprises.
+
+   Le bloc est sous `@supports` : un navigateur sans `base-select` garde le
+   chevron en `background-image` et la liste système, donc rien ne casse.
+   À l'intérieur, le chevron vient de `::picker-icon` — garder le
+   `background-image` donnerait deux flèches. */
+@supports (appearance: base-select) {
+  .field select,
+  .chapter-select,
+  main select {
+    appearance: base-select;
+    -webkit-appearance: base-select;
+    background-image: none;
+    /* Le chevron occupe le flux du bouton : plus besoin de réserve de 38 px. */
+    padding-right: 18px;
+    color: var(--text);
+  }
+
+  .field select::picker-icon,
+  .chapter-select::picker-icon,
+  main select::picker-icon {
+    color: var(--text-3);
+    margin-left: var(--s2);
+    transition: transform var(--duree-rapide) ease, color var(--duree-rapide) ease;
+  }
+
+  .field select:hover::picker-icon,
+  .chapter-select:hover::picker-icon,
+  main select:hover::picker-icon,
+  .field select:open::picker-icon,
+  .chapter-select:open::picker-icon,
+  main select:open::picker-icon {
+    color: var(--accent);
+  }
+
+  .field select:open::picker-icon,
+  .chapter-select:open::picker-icon,
+  main select:open::picker-icon {
+    transform: rotate(180deg);
+  }
+
+  /* La liste : même fond que le contrôle, bordure et ombre de carte. */
+  ::picker(select) {
+    appearance: base-select;
+    margin-top: var(--s1);
+    padding: var(--s1);
+    background: var(--surface-2);
+    border: 1.5px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    box-shadow: var(--shadow);
+    color: var(--text);
+    max-height: 320px;
+    overflow-y: auto;
+  }
+
+  .field select option,
+  .chapter-select option,
+  main select option {
+    padding: 8px 12px;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: var(--t-base);
+    cursor: pointer;
+  }
+
+  .field select option:hover,
+  .chapter-select option:hover,
+  main select option:hover,
+  .field select option:focus-visible,
+  .chapter-select option:focus-visible,
+  main select option:focus-visible {
+    background: var(--surface-3);
+    color: var(--text);
+    outline: none;
+  }
+
+  .field select option:checked,
+  .chapter-select option:checked,
+  main select option:checked {
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+  }
+
+  /* Le checkmark système ferait doublon avec le fond accent. */
+  .field select option::checkmark,
+  .chapter-select option::checkmark,
+  main select option::checkmark {
+    display: none;
+  }
+}
+
+/* ---------------- Cases à cocher et interrupteurs ----------------
+   Demandé le 2026-12-19 : les contrôles de sélection gardaient le dessin du
+   système, hors du thème. Même langage que les champs : fond `--field`,
+   bordure `--line-strong`, coche à l'accent. Aucun token nouveau. */
+input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-content: center;
+  margin: 0;
+  background: var(--field);
+  border: 1.5px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  box-shadow: var(--field-shadow);
+  cursor: pointer;
+  transition: background var(--duree-rapide) ease, border-color var(--duree-rapide) ease;
+}
+
+input[type='checkbox']::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  transform: scale(0);
+  transition: transform var(--duree-rapide) var(--ease-ressort);
+  background: var(--accent-ink);
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+}
+
+input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type='checkbox']:checked::before {
+  transform: scale(1);
+}
+
+input[type='checkbox']:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Interrupteurs (réglages à bascule) : pilule et curseur, comme la maquette.
+   Le curseur est **positionné en absolu** dans la pilule : en flux, il suivait
+   la largeur du contenu et « sautait » d'un état à l'autre (signalé bancal le
+   2026-12-19). Sa géométrie ne dépend plus que de la pilule. */
+.recent-toggle input[type='checkbox'],
+.switch-row input[type='checkbox'] {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--r-pill);
+}
+
+.recent-toggle input[type='checkbox']::before,
+.switch-row input[type='checkbox']::before {
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  margin-top: -8px;
+  border-radius: 50%;
+  background: var(--text-3);
+  clip-path: none;
+  transform: none;
+  transition: transform var(--duree-rapide) var(--ease-ressort),
+    background var(--duree-rapide) ease;
+}
+
+.recent-toggle input[type='checkbox']:checked,
+.switch-row input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.recent-toggle input[type='checkbox']:checked::before,
+.switch-row input[type='checkbox']:checked::before {
+  background: var(--accent-ink);
+  transform: translateX(16px);
+}
+
+/* Curseur (zoom du lecteur) : piste et poignée au thème, au lieu du contrôle
+   natif gris. */
+input[type='range'] {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  cursor: pointer;
+}
+
+input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--accent-ink);
+  box-shadow: var(--card-shadow);
+}
+
+input[type='range']:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  input[type='checkbox'],
+  input[type='checkbox']::before {
+    transition: none;
+  }
+}
+
 .source-search {
   display: flex;
   gap: var(--s2);
@@ -1231,6 +1450,12 @@ main select option {
   box-shadow: 0 0 0 2px rgb(0 0 0 / 0.55);
 }
 
+/* Pastille de catégorie dans une puce de filtre (bibliothèque) : sans marge
+   elle colle au nom de la catégorie. */
+.chip .cat-dot {
+  margin-right: 6px;
+}
+
 .cat-pick {
   margin: var(--s3) 0;
   max-width: 320px;
@@ -1716,6 +1941,13 @@ main select option {
   background: var(--accent-dim);
   border-color: var(--accent);
 }
+/* Un chapitre marqué lu : le numéro s'atténue pour distinguer ce qui reste à
+   lire. Placé AVANT `.courant` (même spécificité) pour que la position de
+   lecture garde sa couleur. */
+.chapter-cell.lu .chapter-num {
+  color: var(--text-3);
+}
+
 /* Le chapitre qu'on est en train de lire.
    Mesuré le 2026-10-09 : aucun marqueur n'existait, donc relire la liste ne
    disait pas où on en était — ni classe, ni attribut, ni texte.
@@ -1845,6 +2077,42 @@ main select option {
   background: var(--surface-3);
 }
 
+/* Le marqueur « lu », jumeau du bouton de téléchargement : même boîte, mais
+   son état se lit (`aria-pressed`) et sa couleur change quand il est actif. */
+.chapter-lu {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  color: var(--text-3);
+  opacity: 0.55;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.chapter-lu.on {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.chapter-lu:hover {
+  opacity: 1;
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.chapter-cell:hover .chapter-lu,
+.chapter-cell:focus-within .chapter-lu {
+  opacity: 1;
+}
+
+.chapter-lu:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .chapter-check input:focus-visible,
 .chapter-open:focus-visible,
 .chapter-dl:focus-visible {
@@ -1939,7 +2207,8 @@ main select option {
   z-index: 60;
   display: flex;
   align-items: center;
-  justify-content: center;
+  /* Les flèches de chapitre occupent les extrémités, le reste au milieu. */
+  justify-content: space-between;
   gap: var(--s2);
   /* Les contrôles se multiplient (mode, double page, ajustement, sens, zoom,
      saut de page) : sur une fenêtre étroite ils passent à la ligne. */
@@ -1951,6 +2220,42 @@ main select option {
   border-radius: var(--r-pill);
   box-shadow: var(--shadow);
   animation: dock-entree var(--duree) var(--ease-ressort);
+}
+
+/* Le bloc du milieu, entre les deux flèches de chapitre. */
+.reader-dock-milieu {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+/* Flèches de chapitre : de vrais boutons ronds à l'accent, pas des glyphes
+   discrets (« pas très visibles », signalé le 2026-12-19). */
+.dock-extremite {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: var(--t-xxl);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.dock-extremite:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.dock-extremite:disabled {
+  opacity: 0.35;
 }
 
 /* Apparition au retour (le clic ramène le dock) : le retrait, lui, est
@@ -1984,6 +2289,103 @@ main select option {
   height: 100%;
   background: var(--accent);
   transition: width 0.18s ease;
+}
+
+/* Fin de bande : le bouton « chapitre suivant » après la dernière page. Il vit
+   dans la zone défilante (donc l'auto-défilement s'y arrête tout seul), pas
+   dans le dock fixe. */
+.fin-bande {
+  display: flex;
+  justify-content: center;
+  padding: var(--s5) var(--s3);
+}
+
+/* ---------------- Lecteur pagé ---------------- */
+/* Une ou deux pages centrées, sans défilement. Le dock est fixe en bas :
+   la réserve de 84 px empêche les pages de passer dessous. */
+.lecteur-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3) 84px;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--reader-bg);
+}
+
+.lecteur-page .page-image {
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+  border-radius: var(--r-sm);
+}
+
+/* Ajustement à la largeur : les pages se partagent la largeur, la hauteur suit
+   le ratio (jamais de déformation, `object-fit: contain`). */
+.lecteur-page.ajuste-largeur .page-image {
+  flex: 1 1 0;
+  height: 100%;
+}
+
+/* Ajustement à la hauteur : la page prend toute la hauteur, la largeur suit. */
+.lecteur-page.ajuste-hauteur .page-image {
+  height: 100%;
+  width: auto;
+  max-width: 100%;
+}
+
+/* Page indisponible en mode pagé : même message que dans la bande, à la
+   taille du cadre. */
+.lecteur-page .page-indisponible {
+  flex: 1;
+  height: 100%;
+}
+
+/* ---------------- Options de lecture (panneau flottant) ---------------- */
+/* Enfant du dock (positionné en absolu) : il se pose juste au-dessus, quelle
+   que soit la hauteur de la barre, et disparaît avec elle. */
+.options-lecture {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--s2));
+  z-index: 70;
+  width: min(340px, calc(100vw - 2 * var(--s3)));
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s4);
+  background: var(--surface);
+  border: 1.5px solid var(--line-strong);
+  border-radius: var(--r);
+  box-shadow: var(--shadow);
+}
+
+.options-tete {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.options-ligne {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  font-size: var(--t-sm);
+  color: var(--text-2);
+}
+
+.options-ligne input[type='range'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.options-ligne select {
+  max-width: 170px;
 }
 
 /* Bilan des pages que la source ne sert pas (mesuré le 2026-10-09 : un
@@ -2203,11 +2605,20 @@ main select option {
   min-height: 0;
   display: flex;
   gap: var(--s2);
+  /* Le rail flottant (4 colonnes) se pose par-dessus la bande. */
+  position: relative;
 }
 
+/* Rail d'aperçus flottant (demandé le 2026-12-19 : « du floating pour les
+   miniatures rangées de 4 ») : un panneau par-dessus la lecture, 4 colonnes,
+   au lieu d'une colonne de 78 px qui réservait sa largeur. La largeur du
+   panneau et la géométrie des tuiles viennent de `lecteur-constantes.ts`. */
 .rail-pages {
-  flex: none;
-  width: 78px;
+  position: absolute;
+  top: var(--s2);
+  right: var(--s2);
+  bottom: var(--s2);
+  z-index: 20;
   overflow-y: auto;
   /* Même visibilité que la bande (mesure du 2026-10-10 : un pouce
      `--surface-3` sur le fond du lecteur faisait 1,43:1 — une commande
@@ -2215,8 +2626,10 @@ main select option {
      thèmes. */
   scrollbar-width: auto;
   scrollbar-color: var(--text-3) transparent;
-  background: var(--surface-2);
-  border-left: 1px solid var(--line-soft);
+  background: var(--surface);
+  border: 1.5px solid var(--line-soft);
+  border-radius: var(--r);
+  box-shadow: var(--shadow);
 }
 
 .rail-inner {
@@ -2226,8 +2639,6 @@ main select option {
 
 .rail-tuile {
   position: absolute;
-  left: 0;
-  right: 0;
   padding: 0;
   overflow: hidden;
   background: var(--surface-2);

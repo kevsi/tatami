@@ -25,6 +25,7 @@ export const SECTIONS_PARAMETRES = [
   { id: "reseau", cleTitre: "reglages.reseau", cleInfo: "reglages.info.reseau" },
   { id: "planificateur", cleTitre: "plan.titre", cleInfo: "reglages.info.planificateur" },
   { id: "notifications", cleTitre: "notif.titre.panneau", cleInfo: "reglages.info.notifications" },
+  { id: "guide", cleTitre: "guide.reglages.titre", cleInfo: "guide.reglages.info" },
   { id: "demarrage", cleTitre: "demarrage.titre", cleInfo: "reglages.info.demarrage" },
   { id: "maj", cleTitre: "maj.titre", cleInfo: "reglages.info.maj" },
   { id: "journal", cleTitre: "journal.titre", cleInfo: "reglages.info.journal" },

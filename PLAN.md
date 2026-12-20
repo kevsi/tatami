@@ -6249,3 +6249,11 @@ il se dit « jamais exécuté » tant que ce n'est pas fait.
 
 - `pnpm tauri build` (release, 26 min 52 s, 2 jobs) → NSIS `Tatami_0.2.0_x64-setup.exe` (56,41 Mo, `ae07c2…41f24`) et MSI `Tatami_0.2.0_x64_en-US.msi` (62,39 Mo, `b7cd79…878a1`), les deux `NotSigned` (attendu sans certificat).
 - Pas de `.sig` ni de `latest.json` : ils exigent la clé minisign de l'updater (`TAURI_SIGNING_PRIVATE_KEY`), distincte d'Authenticode. Les empreintes des notes de release restent donc `À COMPLÉTER` : toute reconstruction les change.
+
+## 2026-12-20 - « Voir plus » : saut des pages répétées, message retiré
+
+- Symptôme signalé : sur MANGASORIGINES, l'écran affichait « ne renvoie qu'une seule page : son catalogue est plus court qu'il n'y paraît » et il fallait cliquer deux fois sur « Voir plus ».
+- Mesure du moteur (`.mesures/sonde-pagination-source.mjs --source MANGASORIGINES --limit 24`) : `offset=0` 24 fiches, `offset=24` 24 nouvelles, `offset=48` **les 24 de `offset=24`** (répétées), `offset=72` 24 nouvelles. Le site pagine bien ; il répète une page à un offset donné.
+- Correctif (`app/page.tsx`) : le message « une seule page » et son état sont supprimés (clés i18n `recherche.une.page` FR+EN retirées, 548 clés) ; quand une page reçue n’apporte 0 fiche nouvelle alors que la source en a rendu, `loadSource` avance d’une fenêtre (au plus deux sauts) au lieu d’arrêter la pagination.
+- Mesure dans l’app (CDP 9226, `.mesures/sonde-voirplus2.mjs --source MANGASORIGINES`) : ouverture 24 cartes, clic 1 → 48, clic 2 → 72, clic 3 → 96, bouton présent à chaque étape.
+- Portes : typecheck 0, lint 0 (5 avertissements), i18n 548 vert, hooks/pages/ipc verts, test vert.

@@ -195,7 +195,7 @@ précise son dossier, parce que la plupart échouent depuis la racine :
 cd apps\desktop
 pnpm typecheck          # tsc --noEmit
 pnpm lint               # eslint ; 5 warnings exhaustive-deps connus, 0 erreur
-pnpm i18n:check         # aucune clé morte ni manquante (549 clés)
+pnpm i18n:check         # aucune clé morte ni manquante (548 clés)
 pnpm hooks:check        # aucune dépendance d'effet recréée à chaque rendu
 pnpm chemins:check      # aucun chemin affiché sans cheminLisible(…)
 pnpm pages:check        # le <img> du lecteur gère l'échec et le dit

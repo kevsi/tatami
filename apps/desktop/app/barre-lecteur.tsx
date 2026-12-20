@@ -260,6 +260,7 @@ export function LecteurBarre({
             le 2026-12-19) : le dock ne garde que les gestes de lecture. */}
         <button
           className={`seg-btn solo${optionsOuvertes ? ' on' : ''}`}
+          data-guide="reader-options"
           aria-pressed={optionsOuvertes}
           aria-label={t('lecteur.options')}
           title={t('lecteur.options')}
@@ -375,7 +376,7 @@ export function LecteurBarre({
             deux lignes. Même esprit que le rail d'aperçus, qui flotte à côté
             de la bande. */}
         {optionsOuvertes && (
-          <div className="options-lecture" role="dialog" aria-label={t('lecteur.options')}>
+          <div className="options-lecture" data-guide="reader-options-panel" role="dialog" aria-label={t('lecteur.options')}>
             <div className="options-tete">
               <b>{t('lecteur.options')}</b>
               <button

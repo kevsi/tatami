@@ -996,6 +996,48 @@ fn un_rejeu_refuse_nest_pas_transitoire() {
     )));
 }
 
+/// Une erreur du moteur arrive dans une enveloppe `Ok({ok:false,error})` :
+/// `is_transient` doit la lire aussi, sinon aucun rejeu n'a lieu pour un DNS ou
+/// un timeout réel — le défaut corrigé le 2026-12-20.
+#[test]
+fn is_transient_lit_aussi_les_enveloppes_du_moteur() {
+    let enveloppe = |code: &str, message: &str| {
+        Ok(serde_json::json!({
+            "id": "x",
+            "ok": false,
+            "error": { "code": code, "message": message }
+        }))
+    };
+    assert!(is_transient(&enveloppe(
+        "INTERNAL",
+        "java.net.UnknownHostException: mangadex.org"
+    )));
+    assert!(is_transient(&enveloppe("TIMEOUT", "délai dépassé")));
+    assert!(is_transient(&enveloppe("RATE_LIMITED", "trop de requêtes")));
+    assert!(!is_transient(&enveloppe("PARSE_ERROR", "sélecteur cassé")));
+    assert!(!is_transient(&enveloppe(
+        "AUTH_REQUIRED",
+        "connexion requise"
+    )));
+    assert!(!is_transient(&enveloppe(
+        "CHALLENGE_REQUIRED",
+        "https://exemple.test"
+    )));
+    assert!(!is_transient(&enveloppe(
+        "CHALLENGE_UNREPLAYABLE",
+        "503 Service Unavailable"
+    )));
+    assert!(!is_transient(&enveloppe(
+        "SOURCE_BLOCKED",
+        "503 Service Unavailable"
+    )));
+    assert!(!is_transient(&Ok(serde_json::json!({
+        "id": "x",
+        "ok": true,
+        "result": {}
+    }))));
+}
+
 /// Le `hello` enregistré doit passer la porte de version que le superviseur
 /// applique au démarrage. C'est la seule vérification qui relie une constante
 /// de notre code à une réponse du moteur.

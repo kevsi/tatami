@@ -11,7 +11,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
@@ -22,6 +24,18 @@ use serde_json::Value;
 const CAP_PAGE: usize = 2048;
 const CAP_COVER: usize = 384;
 const CAP_DIMS: usize = CAP_PAGE + CAP_COVER;
+
+/// Durée de vie maximale d'une image du cache disque. Au-delà, la page relève
+/// d'une autre session de lecture et un CDN peut avoir retiré ses URL : la
+/// relire ferait plus de mal que de bien, le moteur la refetch gratuitement.
+const AGE_MAX_MS: i64 = 7 * 24 * 3600 * 1000;
+/// Quota octets du dossier `cache/`. Mesuré le 2026-12-19 : ~2 665 fichiers
+/// `page-*.bin` / 461 Mo sans aucune borne disque (les plafonds `CAP_PAGE` et
+/// `CAP_COVER` ne bornaient que la mémoire de session).
+const QUOTA_OCTETS: u64 = 512 * 1024 * 1024;
+/// Un balayage disque tous les N écritures : le quota reste tenu en session
+/// longue sans relire le dossier à chaque image servie.
+const ECRITS_ENTRE_PURGES: u64 = 128;
 
 struct DimensionsCache {
     map: HashMap<String, (u32, u32)>,
@@ -149,16 +163,31 @@ pub struct PageCache {
     /// si leur jeton déterministe est réenregistré. Cette FIFO est bornée
     /// indépendamment de l'index.
     dims: Mutex<DimensionsCache>,
+    /// Compteur d'écritures disque, pour le balayage périodique du quota.
+    ecrits: AtomicU64,
 }
 
 impl PageCache {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
+        // Le disque se range à l'ouverture : c'est le seul moment où l'utilisateur
+        // ne paie pas la latence, contrairement à une purge déclenchée par un clic.
+        purger_disque(&dir, crate::store::now_ms(), QUOTA_OCTETS);
         Arc::new(Self {
             index: Mutex::new(Index::vide()),
             dir,
             dims: Mutex::new(DimensionsCache::vide()),
+            ecrits: AtomicU64::new(0),
         })
+    }
+
+    /// Balaye le dossier au plus une fois toutes les `ECRITS_ENTRE_PURGES`
+    /// écritures. Le compteur est monotone et propre à cette instance.
+    fn purger_si_besoin(&self) {
+        let n = self.ecrits.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(ECRITS_ENTRE_PURGES) {
+            purger_disque(&self.dir, crate::store::now_ms(), QUOTA_OCTETS);
+        }
     }
 
     /// Mémorise les dimensions d'une image pour un jeton donné.
@@ -443,6 +472,95 @@ pub fn dossier_cache() -> std::path::PathBuf {
         .join("cache")
 }
 
+/// Source et URL à déclarer quand une image est bloquée par un challenge.
+///
+/// Les deux natures distantes (page et couverture) doivent ouvrir la fenêtre :
+/// une couverture bloquée restait sinon une vignette cassée sans recours, et
+/// le service de protocole ne la signalait jamais (seul `PageRef::Moteur` y
+/// était regardé).
+pub fn url_challenge(page: &PageRef) -> Option<(&str, &str)> {
+    match page {
+        PageRef::Moteur { source, page_url } => Some((source.as_str(), page_url.as_str())),
+        PageRef::Couverture {
+            source,
+            cover_url: Some(cover_url),
+            ..
+        } => Some((source.as_str(), cover_url.as_str())),
+        PageRef::Couverture {
+            cover_url: None, ..
+        }
+        | PageRef::Local { .. } => None,
+    }
+}
+
+/// Purge le cache disque d'images : temporaires résiduels `page-*.tmp*` (un
+/// crash entre l'écriture et le `rename` les laisse sinon pour toujours), puis
+/// entrées plus vieilles que `AGE_MAX_MS`, puis les plus anciennes au-delà de
+/// `quota` octets. Ne touche jamais un fichier qui n'est pas du module.
+///
+/// `maintenant_ms` et `quota` sont injectables pour que les tests vérifient
+/// l'âge et le quota sans attendre sept jours ni écrire 512 Mo.
+fn purger_disque(dir: &Path, maintenant_ms: i64, quota: u64) {
+    let Ok(lecture) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entrees: Vec<(i64, u64, PathBuf)> = Vec::new();
+    let mut temporaires = 0usize;
+    for entree in lecture.flatten() {
+        let chemin = entree.path();
+        let Some(nom) = chemin.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !nom.starts_with("page-") {
+            continue;
+        }
+        if nom.contains(".tmp") {
+            if std::fs::remove_file(&chemin).is_ok() {
+                temporaires += 1;
+            }
+            continue;
+        }
+        if !nom.ends_with(".bin") {
+            continue;
+        }
+        let Ok(meta) = entree.metadata() else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let ms = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if maintenant_ms.saturating_sub(ms) > AGE_MAX_MS {
+            let _ = std::fs::remove_file(&chemin);
+            continue;
+        }
+        entrees.push((ms, meta.len(), chemin));
+    }
+    let total: u64 = entrees.iter().map(|(_, taille, _)| *taille).sum();
+    let mut jetes_quota = 0usize;
+    if total > quota {
+        entrees.sort_by_key(|(ms, _, _)| *ms);
+        let mut restant = total;
+        for (_, taille, chemin) in entrees {
+            if restant <= quota {
+                break;
+            }
+            if std::fs::remove_file(&chemin).is_ok() {
+                restant = restant.saturating_sub(taille);
+                jetes_quota += 1;
+            }
+        }
+    }
+    if temporaires + jetes_quota > 0 {
+        tracing::info!(
+            "cache images purge : {jetes_quota} fichier(s) au quota, {temporaires} temporaire(s)"
+        );
+    }
+}
+
 /// Récupère (cache disque, fichier local, sinon moteur) les octets + content-type.
 ///
 /// L'ordre est toujours le même : le `.cbz` local d'abord (lecture hors ligne),
@@ -514,7 +632,7 @@ pub async fn serve_page(
         debut.elapsed().as_millis()
     );
     let value = sup
-        .request(methode, params, std::time::Duration::from_secs(120))
+        .request_with_retry(methode, params, std::time::Duration::from_secs(120))
         .await
         .map_err(|e| format!("engine: {e}"))?;
     tracing::info!(
@@ -577,6 +695,7 @@ fn ecrire_cache(
         let _ = std::fs::remove_file(&tmp);
         tracing::warn!("cache {} : rename échoué ({e})", final_path.display());
     }
+    cache.purger_si_besoin();
     // Mémorise les dimensions sur les octets déjà en mémoire, sans I/O
     // supplémentaire. Le rename peut avoir échoué, mais les octets sont valides :
     // on stocke quand même (la prochaine relecture cache passera par le moteur
@@ -1053,6 +1172,111 @@ mod tests {
     /// l'ADR-0012 — autrement dit, **un test figeait le défaut au lieu de le
     /// décrire**, et il aurait empêché de le corriger. La persistance est
     /// désormais prouvée par `les_dimensions_survivent_a_un_rechargement_du_cache`.
+    /// Pose un `mtime` absolu (ms depuis l'époque Unix) sur un fichier.
+    fn poser_mtime(chemin: &std::path::Path, ms: i64) {
+        let quand = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(chemin)
+            .expect("ouvrir pour mtime");
+        f.set_modified(quand).expect("mtime");
+    }
+
+    #[test]
+    fn purger_disque_efface_temporaires_et_vieux_et_garde_les_autres() {
+        let garde = crate::download::DossierDeTest::new("cache-purge-age");
+        let dir = garde.chemin();
+        std::fs::create_dir_all(&dir).unwrap();
+        let maintenant = 1_800_000_000_000i64;
+        let frais = dir.join("page-frais.bin");
+        let vieux = dir.join("page-vieux.bin");
+        let temporaire = dir.join("page-jeton.tmp123.bin");
+        let etranger = dir.join("autre.bin");
+        let etranger_page = dir.join("page-etranger.txt");
+        std::fs::write(&frais, b"frais").unwrap();
+        std::fs::write(&vieux, b"vieux").unwrap();
+        std::fs::write(&temporaire, b"tmp").unwrap();
+        std::fs::write(&etranger, b"x").unwrap();
+        std::fs::write(&etranger_page, b"x").unwrap();
+        poser_mtime(&frais, maintenant - 1_000);
+        poser_mtime(&vieux, maintenant - AGE_MAX_MS - 1_000);
+        poser_mtime(&etranger, maintenant - AGE_MAX_MS - 1_000);
+
+        purger_disque(&dir, maintenant, u64::MAX);
+
+        assert!(frais.exists(), "un fichier récent reste");
+        assert!(!vieux.exists(), "un fichier de plus de 7 jours part");
+        assert!(!temporaire.exists(), "un temporaire résiduel part");
+        assert!(etranger.exists(), "un fichier hors module n'est pas touché");
+        assert!(
+            etranger_page.exists(),
+            "page-*.txt n'est pas un fichier du module"
+        );
+    }
+
+    #[test]
+    fn purger_disque_respecte_le_quota_en_jetant_les_plus_anciens() {
+        let garde = crate::download::DossierDeTest::new("cache-purge-quota");
+        let dir = garde.chemin();
+        std::fs::create_dir_all(&dir).unwrap();
+        let maintenant = 1_800_000_000_000i64;
+        let a = dir.join("page-a.bin");
+        let b = dir.join("page-b.bin");
+        let c = dir.join("page-c.bin");
+        for (p, m) in [(&a, 1), (&b, 2), (&c, 3)] {
+            std::fs::write(p, vec![0u8; 100]).unwrap();
+            poser_mtime(p, maintenant - 10_000 + m * 1_000);
+        }
+        // 300 octets pour un quota de 200 : la plus ancienne part, les deux
+        // autres restent (le surplus exact, pas tout).
+        purger_disque(&dir, maintenant, 200);
+        assert!(!a.exists(), "la plus ancienne part au-delà du quota");
+        assert!(b.exists(), "la deuxième reste");
+        assert!(c.exists(), "la plus récente reste");
+    }
+
+    #[test]
+    fn url_challenge_couvre_page_et_couverture_distantes() {
+        let page = PageRef::Moteur {
+            source: "S".to_string(),
+            page_url: "https://x/p1.jpg".to_string(),
+        };
+        assert_eq!(
+            url_challenge(&page),
+            Some(("S", "https://x/p1.jpg")),
+            "une page bloquée demande sa fenêtre"
+        );
+        let couv = PageRef::Couverture {
+            source: "S".to_string(),
+            manga_url: "https://x/m".to_string(),
+            cover_url: Some("https://x/c.jpg".to_string()),
+        };
+        assert_eq!(
+            url_challenge(&couv),
+            Some(("S", "https://x/c.jpg")),
+            "une couverture bloquée demande aussi sa fenêtre"
+        );
+        let couv_sans = PageRef::Couverture {
+            source: "S".to_string(),
+            manga_url: "https://x/m".to_string(),
+            cover_url: None,
+        };
+        assert_eq!(
+            url_challenge(&couv_sans),
+            None,
+            "sans URL de couverture, rien à ouvrir"
+        );
+        let local = PageRef::Local {
+            cbz: std::path::PathBuf::from("x.cbz"),
+            entry: 0,
+        };
+        assert_eq!(
+            url_challenge(&local),
+            None,
+            "un cbz local n'est jamais bloqué"
+        );
+    }
+
     #[test]
     fn l_index_est_vide_apres_redemarrage_du_cache() {
         let garde = crate::download::DossierDeTest::new("cache-restart2");

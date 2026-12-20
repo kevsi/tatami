@@ -96,6 +96,7 @@ import {
 
 import { useApparence } from './apparence';
 import { useI18n, type MessageKey } from './i18n';
+import { GuideOverlay, type GuideAction } from './guide';
 import { notifActive, notifie, setNotifActive, texteNotification } from './notification';
 import {
   lireDemarrage,
@@ -732,7 +733,17 @@ const TOAST_DUREE_MS = 3000;
  */
 let compteurToast = 0;
 
-type Toast = { id: number; texte: string };
+type ToastKind = 'info' | 'download' | 'resume' | 'new' | 'update' | 'error';
+type Toast = {
+  id: number;
+  texte: string;
+  kind?: ToastKind;
+  titre?: string;
+  description?: string;
+  coverToken?: string | null;
+  actionLabel?: string;
+  onAction?: () => void;
+};
 
 /**
  * Pile de notifications, rendue hors du flux : elle survit au changement de vue
@@ -752,19 +763,61 @@ function Toaster({
   if (toasts.length === 0) return null;
   return (
     <div className="toaster" role="status" aria-live="polite">
-      {toasts.map((x) => (
-        <div className="toast" key={x.id}>
-          <span className="toast-texte">{x.texte}</span>
-          <button
-            className="toast-fermer"
-            aria-label={t('notification.fermer')}
-            title={t('notification.fermer')}
-            onClick={() => onClose(x.id)}
-          >
-            {'×'}
-          </button>
-        </div>
-      ))}
+      {toasts.map((x) => {
+        const riche = !!(x.titre || x.description || x.kind);
+        if (!riche) {
+          return (
+            <div className="toast" key={x.id}>
+              <span className="toast-texte">{x.texte}</span>
+              <button
+                className="toast-fermer"
+                aria-label={t('notification.fermer')}
+                title={t('notification.fermer')}
+                onClick={() => onClose(x.id)}
+              >
+                {'×'}
+              </button>
+            </div>
+          );
+        }
+        return (
+          <div className={`toast toast-${x.kind ?? 'info'}`} key={x.id}>
+            <div className="toast-vignette">
+              {x.coverToken ? (
+                <Vignette jeton={x.coverToken} titre={x.titre ?? x.texte} classe="toast-cover" />
+              ) : (
+                <span className="toast-symbole" aria-hidden="true">
+                  {x.kind === 'download' ? '↓' : x.kind === 'resume' ? '▶' : x.kind === 'new' ? '•' : x.kind === 'update' ? '↻' : x.kind === 'error' ? '!' : 'i'}
+                </span>
+              )}
+            </div>
+            <div className="toast-corps">
+              <span className="toast-categorie">{t(`toast.categorie.${x.kind ?? 'info'}` as MessageKey)}</span>
+              <strong className="toast-titre">{x.titre ?? x.texte}</strong>
+              {x.description && <span className="toast-description">{x.description}</span>}
+              {x.actionLabel && x.onAction && (
+                <button
+                  className="toast-action"
+                  onClick={() => {
+                    x.onAction?.();
+                    onClose(x.id);
+                  }}
+                >
+                  {x.actionLabel}
+                </button>
+              )}
+            </div>
+            <button
+              className="toast-fermer"
+              aria-label={t('notification.fermer')}
+              title={t('notification.fermer')}
+              onClick={() => onClose(x.id)}
+            >
+              {'×'}
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1534,6 +1587,10 @@ export default function Home() {
   const rechIdRef = useRef<string | null>(null);
   const [selected, setSelected] = useState<Source | null>(null);
   const [latest, setLatest] = useState<Manga[]>([]);
+  // Miroir synchrone de `latest` : la pagination récursive et la revalidation
+  // lisent l'état **courant**, pas la closure du rendu qui a lancé la requête
+  // (une closure périmée faisait comparer la page 2 à une grille vide).
+  const latestRef = useRef<Manga[]>([]);
   const [latestOffset, setLatestOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [openManga, setOpenManga] = useState<Manga | null>(null);
@@ -1601,6 +1658,9 @@ export default function Home() {
   // source, pagination, filtres). Un rafraîchissement d'arrière-plan revenu
   // après une nouvelle génération décrit une grille qui n'est plus à l'écran.
   const catalogueGen = useRef(0);
+  // Jeton des chargements de `filter_options` : une réponse de la source
+  // précédente ne doit pas poser ses genres sur celle qu'on vient d'ouvrir.
+  const tagsGen = useRef(0);
   // Source à laquelle appartient la grille `latest` affichée. `selected` seul
   // ne le dit pas : ouvrir une fiche pose `selected` sans recharger la grille
   // (mesuré le 2026-12-19, retour à la source vide).
@@ -1703,6 +1763,26 @@ export default function Home() {
   const lotBilan = useRef({ done: 0, failed: 0 });
   const [progressParSource, setProgressParSource] = useState<Map<string, Progress>>(() => new Map());
   const [tab, setTab] = useState<string>('home');
+  const [guideOuvert, setGuideOuvert] = useState(false);
+  const GUIDE_ACTIF_KEY = 'tatami.guide.actif';
+  const GUIDE_BOUTON_KEY = 'tatami.guide.bouton';
+  const [guideActif, setGuideActif] = useState(true);
+  const [guideBouton, setGuideBouton] = useState(true);
+  const ouvrirGuideManuel = () => setGuideOuvert(true);
+  const naviguerDepuisGuide = (action: GuideAction) => {
+    setGuideOuvert(false);
+    if (action === 'sources') {
+      goTab('settings');
+      setSectionActive('sources-perso');
+    } else if (action === 'settings') {
+      goTab('settings');
+      setSectionActive('contenu');
+    } else if (action === 'reader') {
+      goTab('lectures');
+    } else {
+      goTab(action);
+    }
+  };
   // Tâche 3.2 — le flux « mises à jour ». État propre : il est relu au
   // démarrage depuis `localStorage`, donc il survit à un redémarrage. C'est
   // ce que la passe émet ; l'interface ne la déclenche pas.
@@ -1769,6 +1849,14 @@ export default function Home() {
   // précédent, donc deux confirmations rapprochées (« dossier changé » puis
   // « 13 webtoons ») s'effaçaient l'une l'autre — la seconde n'était jamais vue.
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const ajouterToast = useCallback((toast: Omit<Toast, 'id'>, duree = TOAST_DUREE_MS) => {
+    const id = ++compteurToast;
+    setToasts((precedent) => [...precedent, { id, ...toast }]);
+    window.setTimeout(() => {
+      setToasts((precedent) => precedent.filter((x) => x.id !== id));
+    }, duree);
+    return id;
+  }, []);
   // `setNotice` garde son nom et sa signature : les ~8 appelants existants
   // n'ont aucune raison de savoir qu'un toast est désormais affiché.
   const setNotice = useCallback((texte: string) => {
@@ -1854,7 +1942,6 @@ export default function Home() {
   // « dernière mise à jour » coûterait une requête par source).
   const [tri, setTri] = useState<Tri>('source');
   const [rating, setRating] = useState('SUGGESTIVE');
-  const [onePageOnly, setOnePageOnly] = useState(false);
   const [listTimeout, setListTimeout] = useState(60);
   // ─── Découverte de l'accueil (2026-12-18) ───
   // Sources retenues pour le tirage (`null` = toutes, même convention que la
@@ -1977,7 +2064,6 @@ export default function Home() {
   // toujours le premier chapitre, ce qui est inutilisable sur une série de 137.
   const [chapitresVisibles, setChapitresVisibles] = useState<LibraryItem | null>(null);
   const [reader, setReader] = useState<Reader | null>(null);
-
   /** Préchargement du chapitre **survolé** (ou atteint au clavier).
    *
    *  Mesuré le 2026-11-02 : ouvrir un chapitre jamais lu coûte 11 299 ms de
@@ -2643,6 +2729,24 @@ export default function Home() {
       // `hooks:check` ne le voit pas, car elle cherche `t` **dans** le tableau
       // de dépendances — qui est vide.
       void notifie(texteNotification(tCourant.current, passe.nouveaux));
+      const reels = passe.nouveaux.filter((n) => (n.total ?? 0) > 0);
+      if (reels.length > 0) {
+        const total = reels.reduce((n, e) => n + (e.total ?? 0), 0);
+        const series = new Set(reels.map((e) => `${e.source}\u001f${e.manga_url}`)).size;
+        const id = ++compteurToast;
+        setToasts((precedent) => [...precedent, {
+          id,
+          texte: tCourant.current('toast.nouveaux.titre'),
+          kind: 'new',
+          titre: tCourant.current('toast.nouveaux.titre'),
+          description: tCourant.current('toast.nouveaux.description', { n: total, s: series }),
+          actionLabel: tCourant.current('toast.action.nouveautes'),
+          onAction: () => goTab('home'),
+        }]);
+        window.setTimeout(() => {
+          setToasts((precedent) => precedent.filter((x) => x.id !== id));
+        }, 7000);
+      }
 
       setMaj((precedent) => {
         const cumul = new Map<string, MajItem>();
@@ -2711,7 +2815,22 @@ export default function Home() {
             window.localStorage.setItem(MAJ_DERNIER_KEY, String(Date.now()));
             if (etat.disponible) {
               // Discret : un toast, pas de modale qui interrompt la lecture.
-              setNotice(tCourant.current('maj.toast', { version: etat.disponible.version }));
+              const id = ++compteurToast;
+              setToasts((precedent) => [...precedent, {
+                id,
+                texte: tCourant.current('maj.toast', { version: etat.disponible!.version }),
+                kind: 'update',
+                titre: tCourant.current('maj.disponible.titre'),
+                description: tCourant.current('maj.toast', { version: etat.disponible!.version }),
+                actionLabel: tCourant.current('toast.action.voir.mise.a.jour'),
+                onAction: () => {
+                  setSectionActive('maj');
+                  goTab('settings');
+                },
+              }]);
+              window.setTimeout(() => {
+                setToasts((precedent) => precedent.filter((x) => x.id !== id));
+              }, 9000);
             }
           })
           .catch(() => {
@@ -3143,6 +3262,7 @@ export default function Home() {
       // Changer d'onglet quitte la vue en cours (source, fiche) : sinon
       // l'ancien écran, rendu avant l'accueil, resterait affiché par-dessus.
       setOpenManga(null);
+      ficheOuverte.current = null;
       if (id !== 'catalog') setSelected(null);
       // L'infobulle de survol appartient à la vue quittée : la laisser ouverte
       // la ferait flotter au-dessus de l'écran suivant.
@@ -3171,14 +3291,62 @@ export default function Home() {
   // redémarrage alors que la base contenait bien la ligne).
   // `refreshShelf` ne touche l'état qu'APRÈS son `await` : aucun setState
   // synchrone ici. La règle n'analyse pas la suspension et le signale à tort.
+  /* eslint-disable react-hooks/exhaustive-deps -- effet de montage intentionnel,
+     les rappels sont lus depuis les instances stables du premier rendu. */
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refreshShelf();
     void refreshSignets();
+    setGuideActif(window.localStorage.getItem(GUIDE_ACTIF_KEY) !== '0');
+    setGuideBouton(window.localStorage.getItem(GUIDE_BOUTON_KEY) !== '0');
+    if (
+      window.localStorage.getItem(GUIDE_ACTIF_KEY) !== '0'
+      && window.localStorage.getItem('tatami.guide.vu.global') !== '1'
+    ) {
+      window.localStorage.setItem('tatami.guide.vu.global', '1');
+      setGuideOuvert(true);
+    }
     invoke<string[]>('list_disabled_sources')
       .then((r) => setSourcesOff(r ?? []))
       .catch(() => setSourcesOff([]));
+    invoke<HistoryItem[]>('list_recent', { limit: 1, hideAdult: incognito })
+      .then((historique) => {
+        const dernier = (historique ?? [])[0];
+        if (!dernier?.chapter_url) return;
+        const manga = mangaDepuisHistorique(dernier);
+        ajouterToast({
+          texte: dernier.title,
+          kind: 'resume',
+          titre: dernier.title,
+          description: dernier.chapter_title
+            ? `${dernier.chapter_title} · page ${(dernier.page_index ?? 0) + 1}`
+            : `page ${(dernier.page_index ?? 0) + 1}`,
+          coverToken: dernier.cover_token,
+          actionLabel: t('toast.action.reprendre'),
+          onAction: () => {
+            setOpenManga(manga);
+            void invoke<{ chapters: Chapter[] }>('chapters', {
+              source: dernier.source,
+              mangaUrl: dernier.manga_url,
+              mangaTitle: dernier.title,
+            }).then((r) => {
+              const chapitre = (r.chapters ?? []).find((c) => c.url === dernier.chapter_url)
+                ?? (r.chapters ?? [])[dernier.chapter_index];
+              if (chapitre) {
+                void openReaderAt(chapitre, dernier.page_index, dernier.source, dernier.title);
+              } else {
+                setError(t('erreur.reprise.introuvable'));
+              }
+            }).catch((e) => {
+              console.error('reprise impossible', e);
+              setError(t('erreur.reprise.introuvable'));
+            });
+          },
+        }, 9000);
+      })
+      .catch(() => {});
     }, []);
+  /* eslint-enable react-hooks/exhaustive-deps */
 
   // La sélection de sources de l'accueil se lit **dans un effet de montage**,
   // jamais en initialisateur de `useState` : l'export statique ne connaît pas
@@ -3975,12 +4143,18 @@ export default function Home() {
     offset = 0,
     opts?: { tags?: string[]; query?: string },
     transportDejaTente = false,
+    // Fenêtres sautées d'affilée parce qu'elles répétaient la précédente.
+    // Borné : une source qui renvoie toujours la même liste (plusieurs
+    // scripts custom) ne doit pas enchaîner indéfiniment.
+    sauts = 0,
   ) {
     const useTags = opts?.tags ?? activeTags;
     const useQuery = opts?.query ?? mangaQuery;
-    // EXHENTAI utilise des pages de 25 côté parser Kotatsu
-    // (`PagedMangaParser`, pageSize=25). Aligner la fenêtre demandée évite
-    // que ses offsets tombent au milieu d'une page.
+    // EXHENTAI utilise des pages de 25 côté parser Kotatsu (`PagedMangaParser`,
+    // pageSize=25). Avec la taille globale 24, l'offset 24 tombait dans la
+    // première page (24/25) au lieu d'ouvrir la suivante et pouvait sauter des
+    // résultats. Garder cette exception ici aligne la fenêtre demandée et les
+    // offsets envoyés au moteur avec la pagination réelle du parser.
     const taillePageSource = s.name === 'EXHENTAI' ? 25 : pageSize;
     setSelected(s);
     grilleSource.current = s.name;
@@ -3993,12 +4167,12 @@ export default function Home() {
     // encore.
     setError(null);
     setChallenge(null);
-    setLoadingState(true);
+    const terminerChargement = demarrerChargement();
     setChargementT0(Date.now());
     if (offset === 0) {
       setLatest([]);
+      latestRef.current = [];
       setLatestOffset(0);
-      setOnePageOnly(false);
       // `hasMore` peut encore être vrai pour l'ancienne source (bouton
       // « Voir plus » d'une source qui avait 3 pages, sur une autre qui n'en
       // a qu'une) : on le remet à zéro au départ de la première page.
@@ -4021,6 +4195,10 @@ export default function Home() {
         timeoutSecs: listTimeout,
       };
       const r = await invoke<{ list: Manga[]; cacheAt?: number }>('latest', requete);
+      // Une autre source (ou une pagination plus récente) a pris la main
+      // pendant l'attente : cette réponse décrit une grille remplacée. Aucun
+      // état, aucun rafraîchissement, aucune récursion de sa part.
+      if (generation !== catalogueGen.current) return;
       const items = r.list ?? [];
       // Réponse servie par le cache disque : la première page est revalidée en
       // arrière-plan — les titres publiés depuis apparaissent sans clic, et la
@@ -4054,8 +4232,13 @@ export default function Home() {
       // pagination quand rien de neuf n'arrive. Mesuré le 2026-11-02 sur le
       // moteur réel : `custom:lire-manga` renvoie 43 fiches identiques quel
       // que soit l'`offset`.
-      const nouveaux = offset === 0 ? items : nouvellesEntrees(latest, items, mangaKey);
-      setLatest((prev) => (offset === 0 ? items : [...prev, ...nouveaux]));
+      const base = offset === 0 ? [] : latestRef.current;
+      const nouveaux = offset === 0 ? items : nouvellesEntrees(base, items, mangaKey);
+      const suivante = offset === 0 ? items : [...base, ...nouveaux];
+      // Miroir synchrone : la récursion de pagination lit l'état que la page
+      // précédente vient de poser, pas la closure d'un rendu antérieur.
+      latestRef.current = suivante;
+      setLatest(suivante);
       // On avance de la **fenêtre demandée** (`pageSize`), pas du nombre
       // reçu. Les deux ne sont pas égaux quand une source rend des pages plus
       // courtes que la limite, et c'est alors que la pagination s'arrêtait.
@@ -4077,10 +4260,23 @@ export default function Home() {
       setLatestOffset(offset + taillePageSource);
       // Une source qui renvoie 0 au-delà de la première page ne pagine pas
       // (mesuré sur EXHENTAI) : on masque le bouton au lieu de le laisser
-      // promising des résultats qui n'existent pas.
+      // promettre des résultats qui n'existent pas.
       setHasMore(nouveaux.length > 0);
-      if (offset > 0 && nouveaux.length === 0) setOnePageOnly(true);
+      // Une page peut **répéter la précédente** au lieu de rendre vide.
+      // Mesuré le 2026-12-20 sur MANGASORIGINES (`limit=24`) : `offset=0` rend
+      // 24 fiches, `offset=24` en rend 24 autres, `offset=48` rend **les 24 de
+      // 24**, et `offset=72` en rend 24 nouvelles. Sans ce saut, la grille
+      // s'arrêtait à 48 séries, le bouton disparaissait, et il fallait cliquer
+      // deux fois pour atteindre la suite. On avance donc d'une fenêtre tant
+      // que la page reçue n'apporte rien de neuf, au plus deux fois.
+      if (nouveaux.length === 0 && items.length > 0 && sauts < 2) {
+        await loadSource(s, offset + taillePageSource, opts, transportDejaTente, sauts + 1);
+        return;
+      }
     } catch (e) {
+      // Même garde que dans le `try` : un échec d'une génération remplacée ne
+      // doit pas écraser la notice, la santé ou le bandeau de la source courante.
+      if (generation !== catalogueGen.current) return;
       const raw = String(e);
       const url = challengeUrl(raw);
       if (url) {
@@ -4114,6 +4310,7 @@ export default function Home() {
               source: s.name,
               url,
             });
+            if (generation !== catalogueGen.current) return;
             if (octets > 0) {
               setNotice(
                 t('challenge.transport.reussi', { octets: formatTaille(octets) }),
@@ -4134,6 +4331,7 @@ export default function Home() {
             // Cas à part : une page de vérification encore affichée. Le cœur
             // le signale par un code stable (`CHALLENGE_NOT_RESOLVED`) ; on
             // montre alors la phrase traduite dédiée, et non la raison brute.
+            if (generation !== catalogueGen.current) return;
             const texte = String(erreurTransport);
             setNotice(
               texte.includes('CHALLENGE_NOT_RESOLVED')
@@ -4183,17 +4381,24 @@ export default function Home() {
         setHealth(loadHealth());
       }
     } finally {
-      setLoadingState(false);
-      // `latest` et `chapters` remettent `t0` : le message « ça met du temps »
-      // ne doit pas survivre au chargement qui l'a déclenché.
-      setChargementT0(0);
-      setAttenteMs(0);
+      terminerChargement();
+      // Une récursion (saut de fenêtre, transport) a sa propre génération et
+      // son propre `t0` : l'appel extérieur ne doit pas effacer le sien.
+      if (generation === catalogueGen.current) {
+        // `latest` et `chapters` remettent `t0` : le message « ça met du temps »
+        // ne doit pas survivre au chargement qui l'a déclenché.
+        setChargementT0(0);
+        setAttenteMs(0);
+      }
     }
   }
 
   async function loadTags(s: Source) {
+    const jeton = (tagsGen.current += 1);
     try {
       const r = await invoke<{ tags: Tag[] }>('filter_options', { source: s.name });
+      // Seule la source encore ouverte avec le dernier jeton pose ses genres.
+      if (jeton !== tagsGen.current || grilleSource.current !== s.name) return;
       // On conserve la liste **complete** : le plafond TAGS_SHOWN n'est
       // applique qu'a l'affichage (voir le bouton « Voir les N autres »).
       // Tronquer ici rendrait le depliement impossible - c'etait le defaut
@@ -4201,6 +4406,7 @@ export default function Home() {
       setTags(r.tags ?? []);
       setTagsTotal(r.tags?.length ?? 0);
     } catch {
+      if (jeton !== tagsGen.current || grilleSource.current !== s.name) return;
       setTags([]);
       setTagsTotal(0);
     }
@@ -4225,7 +4431,6 @@ function nomSource(s: Source): string {
     setTags([]);
     setTagsExpanded(false);
     setMangaQuery('');
-    setOnePageOnly(false);
     void loadTags(s);
     await loadSource(s, 0, { tags: [], query: '' });
   }
@@ -4248,9 +4453,16 @@ function nomSource(s: Source): string {
     await loadSource(selected, 0, { query: mangaQuery, tags: activeTags });
   }
 
-  const [busy, setBusy] = useState(false);
-  const setLoadingState = (v: boolean) => setBusy(v);
-  const loading = busy;
+  const [operationsEnVol, setOperationsEnVol] = useState(0);
+  const loading = operationsEnVol > 0;
+  // Chaque opération possède son propre compteur : le `finally` d'une requête
+  // périmée éteint sa participation, jamais l'indicateur d'une requête encore
+  // en cours. Remplace le booléen partagé où la première réponse arrivée
+  // éteignait le chargement de la seconde.
+  const demarrerChargement = () => {
+    setOperationsEnVol((n) => n + 1);
+    return () => setOperationsEnVol((n) => Math.max(0, n - 1));
+  };
 
   // **Depuis combien de temps l'écran attend.** Mesuré le 2026-10-16 : sur une
   // source derrière Cloudflare, la grille est restée 60 s sur ses 6 squelettes,
@@ -4419,6 +4631,11 @@ function nomSource(s: Source): string {
 
   async function loadChapters(m: Manga) {
     fermerInfobulle();
+    const cleFiche = `${m.source}|${m.url}`;
+    // La fiche change **avant** le rendu qui met `ficheOuverte` à jour : un
+    // rappel de la fiche précédente encore en vol voit donc immédiatement le
+    // jeton périmé et ne peint rien sur la nouvelle.
+    ficheOuverte.current = cleFiche;
     setOpenManga(m);
     // La reprise relue plus bas appartient à CETTE fiche : la remettre à zéro
     // évite d'afficher — et de pré-charger — celle de la précédente pendant la
@@ -4434,7 +4651,6 @@ function nomSource(s: Source): string {
     // la source de la fiche (`sourceDeLaFiche`).
     const src = sources.find((s) => s.name === m.source);
     if (src) setSelected(src);
-    const cleFiche = `${m.source}|${m.url}`;
     const chapitresEnCache = cacheChapitres.current.get(cleFiche);
     const infoEnCache = cacheInfo.current.get(cleFiche);
     if (chapitresEnCache) setChapters(chapitresEnCache);
@@ -4447,23 +4663,24 @@ function nomSource(s: Source): string {
       setLus(new Set());
       chargerLus(m, cleFiche);
       noterTotalChapitres(m, chapitresEnCache.length);
-      setLoadingState(false);
       setError(null);
       void invoke<Progression | null>('derniere_lecture', {
         source: m.source,
         mangaUrl: m.url,
       })
         .then((p) => {
+          if (ficheOuverte.current !== cleFiche) return;
           setProgression(p);
           setReprisePrete(true);
         })
         .catch(() => {
+          if (ficheOuverte.current !== cleFiche) return;
           setProgression(null);
           setReprisePrete(true);
         });
       return;
     }
-    setLoadingState(true);
+    const terminerChargement = demarrerChargement();
     setError(null);
     if (!chapitresEnCache) setChapters([]);
     if (!infoEnCache) setInfo(null);
@@ -4487,10 +4704,12 @@ function nomSource(s: Source): string {
       mangaUrl: m.url,
     })
       .then((p) => {
+        if (ficheOuverte.current !== cleFiche) return;
         setProgression(p);
         setReprisePrete(true);
       })
       .catch(() => {
+        if (ficheOuverte.current !== cleFiche) return;
         setProgression(null);
         setReprisePrete(true);
       });
@@ -4502,8 +4721,12 @@ function nomSource(s: Source): string {
       mangaTitle: m.title,
     })
       .then((r) => {
-        setInfo(r.manga ?? null);
+        // Le cache est indexé par la fiche : une réponse arrivée après une
+        // navigation reste utile, seule la mutation visible est réservée à la
+        // fiche encore ouverte.
         if (r.manga) cacheInfo.current.set(cleFiche, r.manga);
+        if (ficheOuverte.current !== cleFiche) return r;
+        setInfo(r.manga ?? null);
         // Fiche servie par le cache disque : revalidée en arrière-plan (le
         // résumé, les genres et la couverture peuvent dater d'une session
         // précédente), sans retarder l'affichage — au-delà du seuil de fraîcheur.
@@ -4535,6 +4758,7 @@ function nomSource(s: Source): string {
         // L'utilisateur voyait une liste de chapitres nue et en concluait que la
         // source ne fournissait rien. Le message dit maintenant laquelle des
         // deux a échoué, ce qui est la seule information utile ici.
+        if (ficheOuverte.current !== cleFiche) return;
         setInfo(null);
         setError(t('erreur.fiche', { raison: String(e) }));
       });
@@ -4544,17 +4768,20 @@ function nomSource(s: Source): string {
         mangaUrl: m.url,
         mangaTitle: m.title,
       });
-      setChapters(r.chapters ?? []);
       cacheChapitres.current.set(cleFiche, r.chapters ?? []);
       noterTotalChapitres(m, r.chapters?.length ?? 0);
+      // Même règle que `details` : le cache garde la réponse, l'écran ne la
+      // reçoit que si la fiche qu'il montre est toujours celle-ci.
+      if (ficheOuverte.current !== cleFiche) return;
+      setChapters(r.chapters ?? []);
       // Liste servie par le cache disque : revalidée en arrière-plan pour que
       // les chapitres publiés depuis apparaissent, sans retarder l'affichage
       // qui vient de rendre du déjà connu — au-delà du seuil de fraîcheur.
       if (aRevalider(r.cacheAt, 'chapitres')) void rafraichirChapitres(m, cleFiche);
     } catch (e) {
-      setError(String(e));
+      if (ficheOuverte.current === cleFiche) setError(String(e));
     } finally {
-      setLoadingState(false);
+      terminerChargement();
     }
   }
 
@@ -4727,8 +4954,11 @@ function nomSource(s: Source): string {
         // jamais réduire une grille que l'utilisateur a déjà paginée (avant, il
         // la ramenait à 1 page, et « Voir plus » repartait de l'offset stale).
         // On remplace seulement le début du tableau ; les pages suivantes sont
-        // recollées, dédoublonnées par `source|url`.
-        setLatest((prev) => fusionnerPremierePage(prev, items, mangaKey));
+        // recollées, dédoublonnées par `source|url`. Le miroir synchrone suit :
+        // une pagination relancée juste après verrait sinon l'ancienne base.
+        const suivante = fusionnerPremierePage(latestRef.current, items, mangaKey);
+        latestRef.current = suivante;
+        setLatest(suivante);
       } catch (e) {
         // La grille garde le cache, mais l'état de santé reflète l'échec de la
         // revalidation réseau au lieu de laisser une date ancienne.
@@ -5005,7 +5235,15 @@ function nomSource(s: Source): string {
       // lot, le bilan part une seule fois, à la fin de la file (dans le
       // `finally`), et la progression vit dans la barre du lot.
       if (!lotActif.current) {
-        setNotice(t('notice.telecharge', { f: cheminLisible(file) }));
+        ajouterToast({
+          texte: t('notice.telecharge', { f: cheminLisible(file) }),
+          kind: 'download',
+          titre: t('toast.telechargement.termine.titre'),
+          description: manga.title,
+          coverToken: manga.coverToken,
+          actionLabel: t('toast.action.ouvrir.telechargements'),
+          onAction: () => goTab('downloads'),
+        }, 6000);
       }
       refreshDownloads();
     } catch (e) {
@@ -5029,11 +5267,19 @@ function nomSource(s: Source): string {
         // qui l'a lancé (elle n'a fait qu'empiler les chapitres).
         if (lotActif.current) {
           const { done, failed } = lotBilan.current;
-          setNotice(
-            failed > 0
+          ajouterToast({
+            texte: failed > 0
               ? t('notice.lot.echecs', { n: done, e: failed })
               : t('notice.lot', { n: done }),
-          );
+            kind: failed > 0 ? 'error' : 'download',
+            titre: failed > 0 ? t('toast.telechargement.erreur.titre') : t('toast.telechargement.termine.titre'),
+            description: failed > 0
+              ? t('notice.lot.echecs', { n: done, e: failed })
+              : t('notice.lot', { n: done }),
+            coverToken: manga?.coverToken,
+            actionLabel: t('toast.action.ouvrir.telechargements'),
+            onAction: () => goTab('downloads'),
+          }, 7000);
         }
         lotActif.current = false;
       }
@@ -5731,6 +5977,7 @@ function nomSource(s: Source): string {
   function backToSource() {
     const source = selected;
     setOpenManga(null);
+    ficheOuverte.current = null;
     setChapters([]);
     setChapterLimit(CHAPTER_PAGE);
     setChapterQuery('');
@@ -5748,11 +5995,13 @@ function nomSource(s: Source): string {
   function backToCatalog() {
     setSelected(null);
     setLatest([]);
+    latestRef.current = [];
     // Le marqueur de grille chargée suit la liste : la laisser à l'ancien nom
     // ferait croire à `backToSource` que la grille est encore là alors qu'elle
     // vient d'être vidée (mesuré le 2026-12-19 : retour à la source → 0 webtoon).
     grilleSource.current = null;
     setOpenManga(null);
+    ficheOuverte.current = null;
     setChapters([]);
     setChapterLimit(CHAPTER_PAGE);
     setChapterQuery('');
@@ -6111,6 +6360,23 @@ function renderSuperpositions() {
       <BaseMemoireBanner visible={baseEnMemoire} />
       <RetourHaut />
       <InfobulleSurvol survol={survolCarte} nomSource={nomSourceParNom} />
+      {guideBouton && (
+        <button
+          className="guide-bouton"
+          type="button"
+          onClick={ouvrirGuideManuel}
+          aria-label={t('guide.ouvrir')}
+          title={t('guide.ouvrir')}
+        >
+          {'?'}
+        </button>
+      )}
+      {guideOuvert && (
+        <GuideOverlay
+          onClose={() => setGuideOuvert(false)}
+          onNavigate={naviguerDepuisGuide}
+        />
+      )}
     </>
   );
 }
@@ -7603,6 +7869,42 @@ useEffect(() => {
           <p className="muted">{t('notif.reglage.note2')}</p>
         </section>
 
+        <section className="panel" id={ancreSection('guide')} hidden={sectionActive !== 'guide'}>
+          <h2>{t('guide.reglages.titre')}</h2>
+          <label className="switch-row">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={guideActif}
+              onChange={(e) => {
+                const actif = e.target.checked;
+                setGuideActif(actif);
+                window.localStorage.setItem(GUIDE_ACTIF_KEY, actif ? '1' : '0');
+                if (!actif) setGuideOuvert(false);
+              }}
+            />
+            <span>{t('guide.reglages.activer')}</span>
+          </label>
+          <p className="muted">{t('guide.reglages.activer.note')}</p>
+          <label className="switch-row">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={guideBouton}
+              onChange={(e) => {
+                const actif = e.target.checked;
+                setGuideBouton(actif);
+                window.localStorage.setItem(GUIDE_BOUTON_KEY, actif ? '1' : '0');
+              }}
+            />
+            <span>{t('guide.reglages.bouton')}</span>
+          </label>
+          <p className="muted">{t('guide.reglages.bouton.note')}</p>
+          <button className="btn" type="button" onClick={() => setGuideOuvert(true)}>
+            {t('guide.ouvrir')}
+          </button>
+        </section>
+
         {/* Tâche 3.4 — démarrage automatique.
          *
          *  L'état affiché est celui que le **système** rapporte, relu après
@@ -8171,7 +8473,7 @@ useEffect(() => {
             value={collectionQuery}
             onChange={(e) => setCollectionQuery(e.target.value)}
           />
-          <label className="recent-toggle" title={t('accueil.incognito.note')}>
+          <label className="recent-toggle" data-guide="home-incognito" title={t('accueil.incognito.note')}>
             <input
               type="checkbox"
               checked={incognito}
@@ -8281,7 +8583,7 @@ useEffect(() => {
                 </button>
               </div>
             ) : (
-              <div className="dl-grid">
+              <div className="dl-grid" data-guide="lectures-list">
                 {favorisAffiches.map((f) => {
                   const m = mangaDepuisFavori(f);
                   // Reprise : le favori n'a pas d'historique à lui, mais
@@ -8377,7 +8679,7 @@ useEffect(() => {
             {t('collection.recherche.vide', { q: collectionQuery.trim() })}
           </p>
         ) : (
-          <div className="dl-grid">
+          <div className="dl-grid" data-guide="downloads-list">
             {historiqueAffiche.map((h) => (
               <article className="dl-card ouvrable" key={`${h.source}|${h.manga_url}`}>
                 <Vignette jeton={h.cover_token} titre={h.title} />
@@ -8442,7 +8744,7 @@ useEffect(() => {
                 {t('collection.recherche.vide', { q: collectionQuery.trim() })}
               </p>
             ) : (
-            <div className="bm-list">
+            <div className="bm-list" data-guide="lectures-bookmarks">
               {signetsAffiches.map((b) => (
                 <div
                   className="bm"
@@ -8517,7 +8819,7 @@ useEffect(() => {
          *  Le bouton est **avant** la liste : l'écran « aucun webtoon » est
          *  précisément celui où l'utilisateur a le plus besoin d'importer, et
          *  un bouton sous un texte de vide serait invisible. */}
-        <section className="panel import">
+        <section className="panel import" data-guide="downloads-import">
           <h2>{t('import.titre')}</h2>
           <p className="muted">{t('import.note')}</p>
           <div className="row-actions">
@@ -8991,6 +9293,23 @@ if (reader) {
             chargeur de chapitre, lui, est aussi utile dans le lecteur (changement
             de chapitre via le sélecteur). */}
         {renderChargement()}
+        {guideBouton && (
+          <button
+            className="guide-bouton guide-bouton-lecteur"
+            type="button"
+            onClick={ouvrirGuideManuel}
+            aria-label={t('guide.ouvrir')}
+            title={t('guide.ouvrir')}
+          >
+            {'?'}
+          </button>
+        )}
+        {guideOuvert && (
+          <GuideOverlay
+            onClose={() => setGuideOuvert(false)}
+            onNavigate={naviguerDepuisGuide}
+          />
+        )}
         <LecteurBarre
           dockVisible={dockLecteur}
           titre={reader.mangaTitre || openManga?.title}
@@ -9890,12 +10209,6 @@ if (reader) {
           <p className="muted">{t('source.vide')}</p>
         )}
 
-        {onePageOnly && (
-          <p className="muted note">
-            {t('recherche.une.page', { source: selected ? nomSource(selected) : '' })}
-          </p>
-        )}
-
         {hasMore && (
           <button
             className="btn btn-more"
@@ -10052,7 +10365,7 @@ if (reader) {
                 {t('accueil.decouverte.titre')}
                 <span className="muted">{t('accueil.decouverte.sous.titre')}</span>
               </div>
-              <div className="dec-grid">
+              <div className="dec-grid" data-guide="home-discovery">
                 {cartesGrille.map((m, i) => (
                   <div
                     key={mangaKey(m)}
@@ -10345,7 +10658,7 @@ if (reader) {
         }}
       />
 
-      <div className="chips" role="group" aria-label={t('reglages.langue')}>
+      <div className="chips" data-guide="catalog-options" role="group" aria-label={t('reglages.langue')}>
         {langs.map((code) => (
           <button
             key={code}
@@ -10416,12 +10729,12 @@ if (reader) {
                 {t('catalogue.epinglees')}
                 <span className="muted">{epingleesTiles.length}</span>
               </div>
-              <div className="grid">
+              <div className="grid" data-guide="catalog-sources">
                 {epingleesTiles.map(renderSourceSlot)}
               </div>
             </>
           )}
-          <div className="lang-grid" aria-busy={chargementCatalogue || undefined}>
+          <div className="lang-grid" data-guide="catalog-custom" aria-busy={chargementCatalogue || undefined}>
             <button
               className="lang-tile import-card"
               data-card-perso=""

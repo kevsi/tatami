@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -45,6 +46,10 @@ use serde_json::Value;
 /// ferait plus de mal que de bien, et le réseau de la source la rafraîchit en
 /// une requête. 7 jours = « la semaine dernière » est encore plausible.
 const AGE_MAX_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// Un balayage d'évacuation par genre tous les N écritures : borner la session
+/// longue sans relire le dossier à chaque liste mise en cache.
+const ECRITS_ENTRE_PURGES: u64 = 64;
 
 /// Plafond de l'index de session chapitre→manga (cf. `indexer_chapitres`).
 /// Ordre de grandeur : une fiche ≈ 100-2 000 chapitres, donc 50 000 couvre des
@@ -107,6 +112,9 @@ pub struct MetaCache {
     /// sert qu'aux refus du moteur pendant une même session (cf.
     /// `indexer_chapitres`, et `commands.rs::pages` qui l'interroge).
     chapitres: Mutex<HashMap<String, (String, String)>>,
+    /// Compteur d'écritures : cadence l'évacuation et rend les noms de
+    /// temporaires uniques entre écritures concurrentes.
+    ecrits: AtomicU64,
 }
 
 impl MetaCache {
@@ -122,6 +130,7 @@ impl MetaCache {
         let cache = Self {
             dir,
             chapitres: Mutex::new(HashMap::new()),
+            ecrits: AtomicU64::new(0),
         };
         cache.purger(None);
         Arc::new(cache)
@@ -205,12 +214,19 @@ impl MetaCache {
             let _ = fs::remove_file(&chemin);
             return None;
         }
+        if crate::store::now_ms().saturating_sub(env.at) > AGE_MAX_MS {
+            let _ = fs::remove_file(&chemin);
+            return None;
+        }
         Some((env.at, env.donnees))
     }
 
-    /// Écrit une entrée (remplace toute entrée existante de la même cle), puis
-    /// fait respecter le plafond du genre. Silencieux en cas d'échec disque :
-    /// un cache qui s'écrit mal ne doit pas casser une réponse réseau correcte.
+    /// Écrit une entrée **atomiquement** (fichier temporaire puis `rename`) :
+    /// une écriture interrompue ou concurrente ne laisse jamais un JSON partiel
+    /// qu'une lecture prendrait pour une entrée corrompue et supprimerait.
+    /// L'évacuation du plafond est périodique, pas à chaque écriture.
+    /// Silencieux en cas d'échec disque : un cache qui s'écrit mal ne doit pas
+    /// casser une réponse réseau correcte.
     pub fn ecrire(&self, genre: Genre, cle: &str, donnees: &Value) {
         let env = Enveloppe {
             genre: nom_genre(genre).to_string(),
@@ -221,11 +237,28 @@ impl MetaCache {
         let Ok(octets) = serde_json::to_vec(&env) else {
             return;
         };
-        if let Err(e) = fs::write(self.chemin(genre, cle), octets) {
+        let n = self.ecrits.fetch_add(1, Ordering::Relaxed) + 1;
+        let final_path = self.chemin(genre, cle);
+        let nom = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("meta");
+        let tmp = self
+            .dir
+            .join(format!(".{nom}.{}.{n}.tmp", std::process::id()));
+        if let Err(e) = fs::write(&tmp, &octets) {
+            let _ = fs::remove_file(&tmp);
             tracing::warn!("meta non ecrit ({e})");
             return;
         }
-        self.evacuer(genre, genre.plafond());
+        if let Err(e) = fs::rename(&tmp, &final_path) {
+            let _ = fs::remove_file(&tmp);
+            tracing::warn!("meta non ecrit ({e})");
+            return;
+        }
+        if n.is_multiple_of(ECRITS_ENTRE_PURGES) {
+            self.evacuer(genre, genre.plafond());
+        }
     }
 
     /// Chemin : `meta/<prefixe>_<empreinte>.json`. L'empreinte est celle de
@@ -430,6 +463,41 @@ mod tests {
             nb_fichiers(&c),
             1,
             "un seul fichier, dans le dossier du cache"
+        );
+    }
+
+    #[test]
+    fn une_entree_trop_vieille_est_un_manque_meme_si_le_fichier_est_recent() {
+        let (c, _garde) = cache();
+        // `at` dans l'enveloppe fait foi : un fichier dont le mtime est neuf
+        // (restauré, copié) ne doit pas resservir une liste de plus de 7 jours.
+        let env = Enveloppe {
+            genre: "pages".to_string(),
+            cle: "S|u".to_string(),
+            at: crate::store::now_ms() - AGE_MAX_MS - 1_000,
+            donnees: json!({ "pages": [] }),
+        };
+        let chemin = c.chemin(Genre::Pages, "S|u");
+        fs::write(&chemin, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert!(
+            c.lire(Genre::Pages, "S|u").is_none(),
+            "l'âge de l'enveloppe est vérifié à la lecture"
+        );
+    }
+
+    #[test]
+    fn une_ecriture_remplace_sans_temporaire_ni_perte() {
+        let (c, _garde) = cache();
+        c.ecrire(Genre::Pages, "S|u", &json!({ "n": 1 }));
+        c.ecrire(Genre::Pages, "S|u", &json!({ "n": 2 }));
+        let (_, relu) = c
+            .lire(Genre::Pages, "S|u")
+            .expect("relu après remplacement");
+        assert_eq!(relu, json!({ "n": 2 }));
+        assert_eq!(
+            nb_fichiers(&c),
+            1,
+            "aucun fichier temporaire ne reste dans le dossier"
         );
     }
 

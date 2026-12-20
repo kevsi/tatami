@@ -165,7 +165,10 @@ pub fn transport_a_tenter(message: &str, url: Option<&str>, deja_tente: bool) ->
 }
 
 pub fn is_transient(result: &Result<Value, String>) -> bool {
-    let Err(message) = result else {
+    // Les erreurs du **moteur** arrivent dans l'enveloppe `Ok({ok:false,error})` :
+    // ne lire que `Err` les déclarait toutes définitives, donc `chapters`,
+    // `pages`, `details` et `latest` ne rejouaient jamais un timeout ou un DNS.
+    let Some(message) = erreur_de(result) else {
         return false;
     };
     // `AUTH_REQUIRED` (tâche 0.13) n'est pas transitoire : c'est une décision
@@ -744,61 +747,45 @@ impl Supervisor {
             .map_err(|_| format!("sidecar relancé pendant {method}"))
     }
 
-    /// Comme `request`, mais réessaie les échecs réseau transitoires.
-    ///
-    /// Un `UnknownHostException` ou un timeout arrive sur des sources qui
-    /// répondent très bien une seconde plus tard (DNS qui titille, box qui
-    /// bascule). Sans nouvelle tentative, un chapitre était marqué en échec
-    /// définitivement alors que le simple fait de réessayer suffisait.
-    /// Les erreurs définitives (paramètre invalide, challenge anti-bot) ne sont
-    /// jamais réessayées.
+    /// Rejeu des échecs transitoires, **sans** transport webview (pas
+    /// d'`AppHandle`). Délègue au même corps que `request_avec_transport` : une
+    /// seule règle de rejeu et de transport, jamais deux à faire diverger.
     pub async fn request_with_retry(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.request_avec_reprise(None, method, params, timeout)
+            .await
+    }
+
+    /// Corps commun : rejeu des échecs transitoires, puis **un** passage par le
+    /// transport webview si l'échec est un challenge rejouable jamais tenté.
+    ///
+    /// `app_source` absent = pas de transport (commandes sans `AppHandle` :
+    /// planificateur, téléchargeur, recherche, images du protocole).
+    async fn request_avec_reprise(
+        &self,
+        app_source: Option<(&tauri::AppHandle, &str)>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let mut attempt = 0;
-        loop {
+        let premier = loop {
             let result = self.request(method, params.clone(), timeout).await;
             if attempt >= RETRY_ATTEMPTS || !is_transient(&result) {
-                return result;
+                break result;
             }
             attempt += 1;
             let wait = RETRY_BASE * attempt;
             tracing::warn!("{method}: échec transitoire, nouvel essai dans {wait:?}");
             tokio::time::sleep(wait).await;
-        }
-    }
-
-    /// Requête au moteur, avec **un** passage par le transport webview si — et
-    /// seulement si — l'échec est un challenge rejouable jamais tenté.
-    ///
-    /// ## Pourquoi ici, et pas dans l'interface
-    ///
-    /// Tant que le transport n'était appelé que depuis `loadSource`, il ne
-    /// couvrait que `latest`. Mesuré le 2026-10-14 sur HENTAIZONE : la liste
-    /// passait, puis `details` et `chapters` échouaient — **chacune est une
-    /// autre URL**, et rien ne les faisait passer par le transport. Un parcours en
-    /// demande des dizaines : l'interface n'est donc pas l'endroit, c'est ici,
-    /// une fois, que tous les chemins passent.
-    ///
-    /// ## Une tentative par URL, pas une par commande
-    ///
-    /// Voir `transports_tentes`.
-    ///
-    /// Si le transport **échoue**, l'erreur d'origine est renvoyée telle quelle :
-    /// c'est elle que l'interface sait traduire, et un second message ici ferait
-    /// perdre au front la distinction entre « à vérifier » et « inaccessible ».
-    pub async fn request_avec_transport(
-        &self,
-        app: &tauri::AppHandle,
-        source: &str,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        let premier = self.request(method, params.clone(), timeout).await;
+        };
+        let Some((app, source)) = app_source else {
+            return premier;
+        };
         let Some(erreur) = erreur_de(&premier) else {
             return premier;
         };
@@ -827,6 +814,9 @@ impl Supervisor {
                 tracing::info!(
                     "transport: {method} source={source} octets={octets} — nouvelle tentative"
                 );
+                // Une seule nouvelle requête après le transport : les tentatives
+                // ont déjà été bornées par la boucle précédente. Aucun appel
+                // récursif, donc aucune chaîne async infiniment imbriquée.
                 self.request(method, params, timeout).await
             }
             Err(e) => {
@@ -837,6 +827,38 @@ impl Supervisor {
                 premier
             }
         }
+    }
+
+    /// Requête au moteur, avec rejeu transitoire puis **un** passage par le
+    /// transport webview si — et seulement si — l'échec est un challenge
+    /// rejouable jamais tenté.
+    ///
+    /// ## Pourquoi ici, et pas dans l'interface
+    ///
+    /// Tant que le transport n'était appelé que depuis `loadSource`, il ne
+    /// couvrait que `latest`. Mesuré le 2026-10-14 sur HENTAIZONE : la liste
+    /// passait, puis `details` et `chapters` échouaient — **chacune est une
+    /// autre URL**, et rien ne les faisait passer par le transport. Un parcours en
+    /// demande des dizaines : l'interface n'est donc pas l'endroit, c'est ici,
+    /// une fois, que tous les chemins passent.
+    ///
+    /// ## Une tentative par URL, pas une par commande
+    ///
+    /// Voir `transports_tentes`.
+    ///
+    /// Si le transport **échoue**, l'erreur d'origine est renvoyée telle quelle :
+    /// c'est elle que l'interface sait traduire, et un second message ici ferait
+    /// perdre au front la distinction entre « à vérifier » et « inaccessible ».
+    pub async fn request_avec_transport(
+        &self,
+        app: &tauri::AppHandle,
+        source: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.request_avec_reprise(Some((app, source)), method, params, timeout)
+            .await
     }
 
     /// Oublie les tentatives de transport **du même hôte** que cette URL.

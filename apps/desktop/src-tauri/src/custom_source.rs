@@ -103,8 +103,21 @@ pub fn importer_source_impl(
         return Err("traversal de chemin détecté dans le nom de fichier".to_string());
     }
 
-    // --- 5. Copie ---
-    fs::copy(src, &dest_canon).map_err(|e| format!("copie du script impossible : {e}"))?;
+    // --- 5. Copie atomique ---
+    // Écrire directement `dest_canon` expose au watcher du moteur un fichier
+    // encore incomplet (`CREATE` puis `MODIFY`) : il peut tenter Nashorn pendant
+    // la copie et conserver seulement un échec temporaire. On lit tout d'abord,
+    // puis on passe par le fichier temporaire du dossier de destination déjà
+    // utilisé par le semis des sources livrées.
+    let octets = fs::read(src).map_err(|e| format!("lecture du script impossible : {e}"))?;
+    if octets.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "script trop volumineux (max {} Ko, reçu {} Ko)",
+            MAX_SCRIPT_BYTES / 1024,
+            octets.len() / 1024
+        ));
+    }
+    ecrire_atomique(&dest_canon, &octets)?;
 
     let dest_str = dest_canon
         .to_str()
@@ -332,12 +345,30 @@ fn empreinte(chemin: &Path) -> Result<String, String> {
 /// Écrit un fichier par `tmp` + `rename`, comme le reste du dépôt : un arrêt
 /// au milieu ne laisse jamais un script tronqué que le moteur lirait.
 fn ecrire_atomique(dest: &Path, octets: &[u8]) -> Result<(), String> {
-    let tmp = dest.with_extension("js.tmp");
+    let nom = dest
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| "nom de destination illisible".to_string())?;
+    let tmp = dest.with_file_name(format!("{nom}.{}.tmp", std::process::id()));
     fs::write(&tmp, octets).map_err(|e| format!("écriture de {} : {e}", tmp.display()))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("synchronisation de {} : {e}", tmp.display())
+        })?;
     if dest.exists() {
-        fs::remove_file(dest).map_err(|e| format!("remplacement de {} : {e}", dest.display()))?;
+        fs::remove_file(dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("remplacement de {} : {e}", dest.display())
+        })?;
     }
-    fs::rename(&tmp, dest).map_err(|e| format!("renommage de {} : {e}", tmp.display()))
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("renommage de {} : {e}", tmp.display())
+    })
 }
 
 /// Recopie les sources livrées dans le dossier que lit le moteur.
@@ -651,6 +682,46 @@ mod tests {
         assert_eq!(liste.len(), 1);
         assert_eq!(liste[0].id, "ma-source");
 
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+
+    #[test]
+    fn importer_remplace_une_source_sans_fichier_temporaire_residuel() {
+        let store = store_memoire();
+        let dest_dir = std::env::temp_dir().join(format!(
+            "tatami-cs-dest-{}-{}-remplacement",
+            std::process::id(),
+            COMPTEUR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let source_dir = std::env::temp_dir().join(format!(
+            "tatami-cs-source-{}-{}",
+            std::process::id(),
+            COMPTEUR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("remplacee.js");
+        fs::write(&source, "// v1").unwrap();
+
+        importer_source_impl(&store, source.to_str().unwrap(), &dest_dir)
+            .expect("premier import doit réussir");
+        fs::write(&source, "// v2").unwrap();
+        importer_source_impl(&store, source.to_str().unwrap(), &dest_dir)
+            .expect("remplacement doit réussir");
+
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("remplacee.js")).unwrap(),
+            "// v2",
+        );
+        assert!(
+            fs::read_dir(&dest_dir).unwrap().all(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".js")),
+            "aucun fichier temporaire ne doit rester dans le dossier des sources",
+        );
+
+        let _ = fs::remove_dir_all(&source_dir);
         let _ = fs::remove_dir_all(&dest_dir);
     }
 

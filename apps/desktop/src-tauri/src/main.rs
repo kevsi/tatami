@@ -18,7 +18,6 @@ use tauri::Manager;
 // « allow the macro to be resolved with the same path as the command function »).
 // L'import de `commands` ci-dessous n'est donc pas cosmétique : sans lui, le
 // chemin de `generate_handler!` ne se résout pas.
-use tatami_desktop::pagecache::PageRef;
 use tatami_desktop::{
     backup, challenge, commands, custom_source, download, journal, library, maj, metacache, moteur,
     pagecache, recherche, scheduler, shelf, store, tray,
@@ -267,8 +266,8 @@ fn main() {
                         // pouvoir demander sa fenêtre, sinon elle reste
                         // simplement une page cassée (voir
                         // `challenge::signaler_challenge_lecture`).
-                        if let PageRef::Moteur { source, page_url } = &pages {
-                            challenge::signaler_challenge_lecture(&app, source, page_url, &e);
+                        if let Some((source, url)) = pagecache::url_challenge(&pages) {
+                            challenge::signaler_challenge_lecture(&app, source, url, &e);
                         }
                         responder.respond(not_found());
                     }

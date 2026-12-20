@@ -21,6 +21,13 @@ nécessaire.
 > « Informations complémentaires », puis « Exécuter quand même ». Comparez l'empreinte SHA-256
 > publiée dans la release avec celle du fichier téléchargé.
 
+## 🔄 Mises à jour
+
+À partir de la 0.2.0, Tatami se met à jour lui-même : vérification au démarrage au plus une fois
+par 24 h (désactivable), installation depuis les réglages. Les mises à jour sont signées et
+vérifiées avant installation, et une version inférieure n'est jamais proposée. Procédure de
+release et retour arrière : [`docs/mise-a-jour.md`](docs/mise-a-jour.md).
+
 ## ✨ Fonctionnalités
 
 - **Catalogue** — plus de 1 370 sources, recherche globale, filtres par langue et tri.
@@ -55,8 +62,9 @@ Le réseau n'est utilisé que pour :
 
 - les sources que vous consultez ;
 - la vérification des favoris par le planificateur, désactivable dans les réglages ;
-- la résolution DNS en DNS-over-HTTPS via Cloudflare ;
 - une mise à jour du moteur, uniquement si vous fournissez vous-même le manifeste signé.
+
+Les noms de domaine sont résolus par le résolveur de votre système, comme pour toute application.
 
 ## 🩺 Problèmes courants
 
@@ -71,6 +79,9 @@ Le réseau n'est utilisé que pour :
 
 **GPLv3** — voir [`LICENSE`](LICENSE). La licence est imposée par `kotatsu-parsers-redo`, dont le
 moteur JVM dépend.
+
+Conditions d'utilisation de l'application : [`docs/conditions-utilisation.md`](docs/conditions-utilisation.md).
+Politique de confidentialité : [`docs/privacy-policy.md`](docs/privacy-policy.md).
 
 Tatami s'appuie sur [Kotatsu](https://github.com/KotatsuApp/Kotatsu),
 [Kotatsu-Redo](https://github.com/Kotatsu-Redo/Kotatsu-Redo) et

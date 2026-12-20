@@ -16,7 +16,7 @@
 </head>
 <body>
   <h1>Politique de confidentialité — Tatami</h1>
-  <p class="meta">Dernière mise à jour : 25 novembre 2026</p>
+  <p class="meta">Dernière mise à jour : 19 décembre 2026</p>
 
   <p>Tatami est un client de bureau (Windows) de lecture de manga. Cette politique décrit comment l'application traite les données. Tatami est un logiciel libre sous licence GPLv3.</p>
 
@@ -24,7 +24,7 @@
   <ul>
     <li>Tatami <strong>ne collecte, ne transmet et ne vend aucune donnée personnelle</strong> à l'éditeur ni à des tiers.</li>
     <li>Toutes les données (bibliothèque, historique, favoris, téléchargements) restent <strong>sur votre machine</strong>, dans un fichier SQLite local et sur votre système de fichiers.</li>
-    <li>L'application se connecte uniquement aux <strong>sources de manga que vous choisissez</strong> et, si vous l'activez, aux <strong>services de suivi</strong> (AniList, MyAnimeList, Shikimori, Kitsu) avec votre consentement explicite.</li>
+    <li>L'application se connecte uniquement aux <strong>sources de manga que vous choisissez</strong> (et aux sites que ces sources utilisent).</li>
     <li>Aucun télémètre, aucune analytique, aucune publicité.</li>
   </ul>
 
@@ -38,16 +38,18 @@
     <li><strong>Préférences</strong> : thème, langue, réglages du lecteur, sources activées/désactivées, dossier de téléchargement.</li>
     <li><strong>Cache d'images</strong> : pages et couvertures mises en cache pour la lecture hors ligne.</li>
     <li><strong>Cookies et en-têtes</strong> nécessaires au fonctionnement des sources que vous utilisez (gérés par le moteur de sources).</li>
+    <li><strong>Journaux</strong> : <code>%APPDATA%\Tatami\logs\tatami.log</code> (rotation au-delà de 2 Mo, purgeable depuis les réglages) peut contenir des URL de sources, des titres et des messages d'erreur.</li>
+    <li><strong>Sauvegardes exportées</strong> (si vous en faites) : favoris, historique, signets et catégories dans un fichier JSON que vous choisissez.</li>
   </ul>
-  <p>Ces données ne quittent jamais votre machine, sauf si vous les exportez vous-même (sauvegarde/restauration).</p>
+  <p>Ces données ne quittent jamais votre machine, sauf si vous les exportez vous-même (sauvegarde/restauration). La base locale <strong>n'est pas chiffrée</strong> : elle est protégée par les droits de votre compte Windows, comme vos autres fichiers personnels.</p>
 
   <h2>3. Connexions réseau</h2>
   <p>Tatami effectue des requêtes réseau uniquement dans les cas suivants :</p>
   <ul>
     <li><strong>Sources de manga</strong> : pour rechercher, lister les chapitres et télécharger les pages des sources que vous sélectionnez. Les en-têtes HTTP (agent utilisateur, cookies) sont envoyés à ces sites selon leurs propres conditions d'utilisation.</li>
-    <li><strong>Services de suivi (optionnels)</strong> : si vous connectez un compte AniList, MyAnimeList, Shikimori ou Kitsu, Tatami échange des données avec ces services (listes, progression) via leurs API officielles, avec votre jeton d'accès. Ces jetons sont stockés dans le <strong>trousseau de l'OS</strong> (Windows Credential Manager), jamais en clair dans la base de données.</li>
     <li><strong>Mises à jour</strong> : si vous utilisez la version auto-hébergée, Tatami peut vérifier la disponibilité d'une nouvelle version auprès du dépôt officiel. La version Microsoft Store est mise à jour par le Store.</li>
   </ul>
+  <p>Les sites que vous interrogez voient votre adresse IP et les en-têtes envoyés, exactement comme lors d'une visite avec un navigateur : leurs propres politiques de confidentialité s'appliquent à eux.</p>
   <p>Tatami n'envoie aucune donnée à l'éditeur. Aucun identifiant, aucune télémétrie, aucune statistique d'usage.</p>
 
   <h2>4. Ce que Tatami ne fait pas</h2>
@@ -67,12 +69,11 @@
   <ul>
     <li><strong>Consulter / exporter</strong> : la base de données SQLite et le dossier de téléchargement sont des fichiers ordinaires, accessibles dans le dossier de données.</li>
     <li><strong>Supprimer</strong> : désinstaller l'application et supprimer le dossier de données (<code>%APPDATA%\Tatami</code>) efface l'ensemble des données locales. Pour la version Microsoft Store, la désinstallation supprime aussi les données de l'application.</li>
-    <li><strong>Révoquer l'accès aux services de suivi</strong> : déconnecter le compte dans les réglages de Tatami révoque l'utilisation du jeton ; vous pouvez aussi révoquer l'autorisation côté service (AniList, MAL, etc.).</li>
+    <li><strong>Purger les journaux</strong> : depuis les réglages de l'application (diagnostic), sans attendre leur rotation.</li>
   </ul>
 
   <h2>7. Sécurité</h2>
   <ul>
-    <li>Les jetons OAuth sont stockés dans le trousseau de l'OS (Windows Credential Manager).</li>
     <li>Les téléchargements sont vérifiés (type de fichier déduit des octets, pas des en-têtes) avant écriture.</li>
     <li>Les noms de fichiers dérivés de données distantes sont assainis (protection contre la traversée de chemin).</li>
     <li>Les mises à jour du moteur de sources sont vérifiées par signature et hash avant installation.</li>
@@ -87,7 +88,7 @@
   <hr />
 
   <h1>Privacy Policy — Tatami (English)</h1>
-  <p class="meta">Last updated: November 25, 2026</p>
+  <p class="meta">Last updated: December 19, 2026</p>
 
   <p>Tatami is a desktop manga reader client (Windows). This policy describes how the application handles data. Tatami is free software under the GPLv3 license.</p>
 
@@ -95,7 +96,7 @@
   <ul>
     <li>Tatami <strong>does not collect, transmit, or sell any personal data</strong> to the publisher or third parties.</li>
     <li>All data (library, history, favorites, downloads) stays <strong>on your machine</strong>, in a local SQLite database and on your file system.</li>
-    <li>The application connects only to the <strong>manga sources you choose</strong> and, if you enable it, to <strong>tracking services</strong> (AniList, MyAnimeList, Shikimori, Kitsu) with your explicit consent.</li>
+    <li>The application connects only to the <strong>manga sources you choose</strong> (and the sites those sources use).</li>
     <li>No telemetry, no analytics, no advertising.</li>
   </ul>
 
@@ -109,16 +110,18 @@
     <li><strong>Preferences</strong>: theme, language, reader settings, enabled/disabled sources, download folder.</li>
     <li><strong>Image cache</strong>: pages and covers cached for offline reading.</li>
     <li><strong>Cookies and headers</strong> required for the sources you use (managed by the source engine).</li>
+    <li><strong>Logs</strong>: <code>%APPDATA%\Tatami\logs\tatami.log</code> (rotated beyond 2 MB, purgeable from the settings) may contain source URLs, titles and error messages.</li>
+    <li><strong>Exported backups</strong> (if you make any): favourites, history, bookmarks and categories in a JSON file you choose.</li>
   </ul>
-  <p>This data never leaves your machine unless you export it yourself (backup/restore).</p>
+  <p>This data never leaves your machine unless you export it yourself (backup/restore). The local database is <strong>not encrypted</strong>: it is protected by your Windows account permissions, like your other personal files.</p>
 
   <h2>3. Network connections</h2>
   <p>Tatami makes network requests only in the following cases:</p>
   <ul>
     <li><strong>Manga sources</strong>: to search, list chapters, and download pages from sources you select. HTTP headers (user agent, cookies) are sent to those sites under their own terms of use.</li>
-    <li><strong>Tracking services (optional)</strong>: if you connect an AniList, MyAnimeList, Shikimori, or Kitsu account, Tatami exchanges data with those services (lists, progress) via their official APIs, using your access token. These tokens are stored in the <strong>OS keychain</strong> (Windows Credential Manager), never in plain text in the database.</li>
     <li><strong>Updates</strong>: if you use the self-hosted version, Tatami may check for a new version from the official repository. The Microsoft Store version is updated by the Store.</li>
   </ul>
+  <p>The sites you query see your IP address and the headers sent, exactly as during a browser visit: their own privacy policies apply to them.</p>
   <p>Tatami sends no data to the publisher. No identifier, no telemetry, no usage statistics.</p>
 
   <h2>4. What Tatami does not do</h2>
@@ -138,12 +141,11 @@
   <ul>
     <li><strong>View / export</strong>: the SQLite database and download folder are ordinary files, accessible in the data folder.</li>
     <li><strong>Delete</strong>: uninstalling the application and removing the data folder (<code>%APPDATA%\Tatami</code>) erases all local data. For the Microsoft Store version, uninstallation also removes application data.</li>
-    <li><strong>Revoke access to tracking services</strong>: disconnecting the account in Tatami's settings stops use of the token; you can also revoke authorization on the service side (AniList, MAL, etc.).</li>
+    <li><strong>Purge logs</strong>: from the application settings (diagnostics), without waiting for rotation.</li>
   </ul>
 
   <h2>7. Security</h2>
   <ul>
-    <li>OAuth tokens are stored in the OS keychain (Windows Credential Manager).</li>
     <li>Downloads are verified (file type inferred from bytes, not headers) before writing.</li>
     <li>File names derived from remote data are sanitized (path traversal protection).</li>
     <li>Source engine updates are verified by signature and hash before installation.</li>

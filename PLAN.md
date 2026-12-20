@@ -5918,3 +5918,334 @@ il se dit « jamais exécuté » tant que ce n'est pas fait.
 - Animations (tokens existants, neutralisées en `prefers-reduced-motion`) : entrée en cascade des cartes de découverte, glissement du bloc « À la une » au changement de série, entrée du panneau de Paramètres, pop de la pastille de chapitres, soulèvement de la miniature sélectionnée.
 - Portes : front `typecheck`, `lint` (0 erreur / 5 avertissements), `i18n:check` (488 clés), `hooks:check`, `styles:check`, `pages:check`, `test` 242/242, `build` verts ; moteur `gradle test --rerun-tasks` 226 tests, 0 échec ; Rust `cargo test` 287 + 23 + 1 tests, 0 échec, `cargo fmt --check` vert (clippy : seule erreur préexistante `download.rs:120`, thème hors périmètre, non touchée).
 - Harnais `.mesures/apercu-refonte-accueil.mjs` : a-la-une + infos, clic de sélection, comptes de chapitres bornés (15/19), charger-plus 19 → 40, toast « rien » sur échec simulé, lecteur, retours à la source, Paramètres, 0 erreur console, 0 px de débordement.
+
+## 2026-12-19 — Sélecteurs personnalisables (liste ouverte au thème) et interrupteurs
+
+### Mini-plan
+
+1. Mesurer la version du moteur de la webview (WebView2) pour savoir si `appearance: base-select` est disponible.
+2. Peindre la liste ouverte via `::picker(select)`, sous `@supports` pour garder le repli.
+3. Corriger les interrupteurs (curseur absolu dans la pilule) et le curseur de zoom.
+4. Prouver par capture et par styles calculés.
+
+### Résultats
+
+- WebView2 mesuré : **159.0.4402.55** (Chromium 159, `base-select` livré depuis Chromium 135).
+- `apps/desktop/app/globals.css` : sous `@supports (appearance: base-select)`, `select` passe en `base-select`, le chevron vient de `::picker-icon` (rotation 180° à l'ouverture), et `::picker(select)` peint la liste : fond `--surface-2`, bordure `--line-strong`, rayon `--r-sm`, ombre `--shadow`, options `--surface-3` au survol, `--accent`/`--accent-ink` pour l'option sélectionnée. Hors support, le chevron `background-image` et la liste système restent.
+- Interrupteurs `.recent-toggle` / `.switch-row` : curseur en position absolue (3 px du bord, translation 16 px), la géométrie ne dépend plus de la largeur du contenu ; `input[type=range]` (zoom du lecteur) passe sur piste `--surface-3` et poignée `--accent`.
+- Preuves : `pnpm styles:check` (221 classes, 80 variables) et `pnpm build` verts ; harnais `.mesures/apercu-refonte-accueil.mjs` → `select-theme: base-select, liste rgb(21, 23, 30) bordée rgb(58, 64, 80) rayon 12px, ombre=true, 4 options`, capture `19-select-ouvert.png`, 0 erreur console, 0 débordement.
+- Aucun token nouveau. Rien n'est commité depuis `1faea45`.
+
+## 2026-12-19 — Revue des temps de chargement (mesurée)
+
+### Mini-plan
+
+1. Mesurer via CDP sur l'app réelle : commandes locales, métadonnées (cache puis `refresh: true`), images (froides/chaudes, seule/en parallèle), couvertures.
+2. Mesurer les coups de cache disque réels après écriture, puis la contention `pages refresh: true` + image.
+3. Relire les chemins `page.tsx` / `commands.rs` / `Server.kt` / `pagecache.rs` pour confronter chaque goulot au code.
+4. Écrire la revue ; ne rien corriger sans validation (c'est une revue).
+
+### Résultats
+
+- Revue : `docs/revue-temps-chargement-2026-12-19.md` ; mesures brutes `.mesures/revue-perf-2026-12-19.json`, `revue-perf-cache-2026-12-19.json`, `revue-perf-ui-2026-12-19.json`, `revue-perf-contention-2026-12-19.json` (scripts `revue-perf*.cjs`).
+- Local : `list_sources` 71 ms (1 397 sources), `list_recent` 10 ms, `list_favorites` 7 ms, `list_library` 8 ms.
+- Cache disque : `latest` 7–13 ms, `details` 5–7 ms, `chapters` 6–40 ms (1 207 chapitres), `pages` 7–19 ms. Réseau : 0,27–3,5 s. Cache images : 1 611 fichiers / 298,8 Mo.
+- Images : froides 1,0–1,5 s pièce, 3 en parallèle ≈ 0,55–1,9 s ; chaudes 10–21 ms. Couvertures : **sérialisées par source** — 8 couvertures en 3,09 s (SUSHISCAN) et 1,21 s (LELSCANVF), chaudes 9–29 ms (`fetchCover` reste sous `pool.avec`, contrairement à `fetchImage`).
+- Contention : `pages refresh: true` (déclenché à chaque `cacheAt`, sans seuil) ralentit l'image ouverte en même temps — LELSCANVF 1,63 s → 2,94 s, SUSHISCAN 0,55 s → 1,87 s.
+- Accueil en dev : 15 cartes et 15 vignettes décodées à ~2 s ; `demanderCartes` attend les 6 `latest` (`Promise.allSettled`), plafond 20 s par source.
+- Propositions classées : P1 sortir `fetchCover` du verrou (motif ADR 0019), P2 seuil de fraîcheur avant revalidation, P3 un rafraîchissement par source, P4 découverte progressive ou timeout 8–10 s. Aucun code applicatif modifié, aucun commit.
+
+## 2026-12-19 — Corrections de la revue des temps de chargement (P1–P4)
+
+### Mini-plan
+
+1. P1 : sortir `fetchCover` du verrou de source par un facteur commun avec `fetchImage`, garde de signature et rejeu sous verrou.
+2. P2 : seuil de fraîcheur par genre avant toute revalidation d'arrière-plan (`lib/revalidation.ts`).
+3. P3 : sérialiser les revalidations par source et différer `pages refresh: true` après la première image décodée (ou en erreur).
+4. P4 : plafonner la découverte (10 s effectifs) et peindre les cartes au fil des sources arrivées.
+5. Prouver chaque correction (rouge puis vert quand c'est un garde), mesurer sur l'application réelle, mettre à jour revue, PLAN et LEARNINGS.
+
+### Résultats
+
+- P1 : `engine/src/main/kotlin/org/tatami/engine/Server.kt` — `recupererImage` (`internal suspend fun`, `pool.horsVerrou` + rejeu sous `pool.avec` si les octets ne sont pas une image) partagé par `fetchCover` et `fetchImage`. `ParserPoolHorsVerrouTest` passe de 2 à 4 tests ; preuve rouge : remettre `pool.avec` fait échouer « recupererImage ne tient pas le verrou pendant une image » (`expected: not <null>`), restauré → vert. `gradle test --rerun-tasks` : **228 tests, 0 échec, 43 XML**, `ParserPoolHorsVerrouTest` 4/4 (2,095 s). `scripts/build-engine.ps1` → `OK: engine/dist/tatami-engine (69,9 MB)`. Mesure après reconstruction (`.mesures/revue-perf-corrections-2026-12-19.json`) : SUSHISCAN 8/8 couvertures en **2 819 ms** (somme des latences individuelles 18 762 ms, ≈ ×6,7), LELSCANVF 8/8 en **1 598 ms** (somme 9 889 ms, ≈ ×6,2) ; `app2-out.log` : 8 départs groupés en 8 ms (SUSHISCAN) et 42 ms (LELSCANVF). `cacheSupprime=0` (jetons non mappés aux noms `page-*.bin`), mais durées individuelles 0,8–2,8 s (froid) et départs simultanés dans le journal.
+- P2/P3 : `apps/desktop/lib/revalidation.ts` — `FRAICHEUR_REVALIDATION_MS` (catalogue 15 min, chapitres 15 min, pages 30 min, fiche 4 h), `aRevalider` (7 tests), `enfilerParSource` (file par source, un échec ne bloque pas la suite). `apps/desktop/app/page.tsx` : les 4 sites de revalidation passent par `aRevalider` ; les revalidations sont enfilées par source ; `rafraichirPages` n'est plus lancé dans `openReaderAt`, il est différé (`pagesARevalider`) jusqu'au premier décodage (`noterDims`) ou à la première erreur (`noterPagesEnErreur`) via `lancerPagesEnAttente`. Preuve rouge : `aRevalider` neutralisée en `maintenant - cacheAt >= 0` → tests rouges, restaurée → verts.
+- Mesure P2/P3 (`.mesures/verif-p2-p3-2026-12-19.json`, MANGASORIGINES / Study Group ch. 1, 22 pages) : P2 cache frais (`at=1797694276773`), attente de 5 087 ms après la première image → `at` inchangé, `revalidee:false`. P3 `at` reculé de 2 h (`atPose=1797687086074`) : lecteur à 1 248 ms, première image décodée à 1 276 ms, meta réécrit à 2 980 ms avec `at=1797694292008` → **1 704 ms après le décodage**, `ordre:"apres_decodage"`.
+- P4 : `apps/desktop/lib/accueil-decouverte.ts` — `ajouterSansDoublons` (+2 tests) ; `page.tsx` — `DELAI_DECOUVERTE_S` 20 s → **10 s** (aligné sur le plancher `list_timeout` côté Rust, qui relevait 8 à 10 s) et `surArrivee` de `demanderCartes` accumule les cartes par source ; la grille suit l'accumulation si la sélection change ou si la grille est vide. Mesure (`.mesures/verif-p4-2026-12-19.json`, cache `lt_*` vidé) : 0 carte à 138 ms → **19 cartes à 789 ms** (MANGASORIGINES), alors que les autres sources répondent vers 15:33:30,5–32,2 et que TOONKOTSU échoue vers 15:33:38,9 ; grille finale 19 cartes (sources mélangées).
+- Portes front après la constante à 10 (depuis `apps/desktop`, `cmd /c "pnpm ..."`, sorties dans `.mesures/gates-*.log`) : `typecheck`, `lint` (**0 erreur, 5 avertissements**), `i18n:check` (**496 clés FR/EN**), `hooks:check`, `chemins:check`, `libelles:check`, `francais:check`, `styles:check` (**221 classes, 80 variables**), `pages:check`, `perso:check`, `lecteur:check`, `arrondi:check`, `ipc:check`, `moteur:check`, `test` (**254 passés, 0 échec**) et `build` : **code 0** pour les 16.
+- Moteur : `gradle test --rerun-tasks` → **BUILD SUCCESSFUL**, 228 tests, 0 échec, 43 XML, 6 tâches exécutées. `docs/revue-temps-chargement-2026-12-19.md` complétée (§5). Aucun commit créé ; l'app de mesure et le serveur statique ont été arrêtés, l'instance utilisateur `pnpm tauri dev` n'est pas relancée.
+
+## 2026-12-19 — Quatre fonctionnalités : bibliothèque, auto-téléchargement, confort webtoon, chapitres lus
+
+### Mini-plan
+
+1. Chapitres lus : migration v13 (`chapter_reads` + `favorites.chapters_total`), méthodes `Store`, commandes `shelf`, marquage lu/non lu et compteur X/Y sur la fiche, tests de migration et de store.
+2. Bibliothèque : onglet dédié (`nav.bibliotheque`), grille par catégorie via `Vignette`, tri, reprise, retrait favori, filtre incognito, compteur lus/total.
+3. Auto-téléchargement : `auto_download` dans `Reglages`/`ReglagesVue`/`set_reglages_planificateur`, case dans Paramètres, téléchargement en tâche de fond des nouveaux chapitres des favoris (séquentiel par série), tests Rust.
+4. Confort webtoon : module pur `lib/auto-defilement.ts` testé, play/pause + vitesse dans la barre, indicateur de progression et bouton « chapitre suivant » en fin de bande.
+5. Pour chaque étape : preuve rouge puis verte des portes, clés FR/EN, tokens CSS existants, puis portes front (16) et Rust (`fmt`, `clippy`, `test`).
+
+### Résultats
+
+- (4) Chapitres lus : `SCHEMA_VERSION = 13`, table `chapter_reads(source, manga_url, chapter_url, read_at)` et colonne `favorites.chapters_total`, créées **par présence** (même règle que v9/v12) ; `Favorite` porte `chapters_total` / `chapters_read` (sous-requête bornée par le total). Commandes `list_read_chapters`, `set_chapter_read`, `mark_chapters_read`, `note_chapters_total` enregistrées dans `main.rs`. Fiche : marqueur lu/non lu par chapitre, « tout marquer comme lu / non lu », compteur `X/N lus` ; le total est noté à l'ouverture de la fiche.
+  - Preuves : `store::tests::chapitres_lus_marques_et_comptes_dans_les_favoris`, `migration_v13_cree_chapter_reads_et_le_total`. App réelle : fiche « Versatile Mage », 100 cellules rendues (plafond d'affichage) sur 904 chapitres, 100 boutons lu, compteur `0/904` → clic → `1/904` → second clic → `0/904` (état rendu).
+- (1) Bibliothèque : 6ᵉ onglet, toutes les couvertures par `Vignette`, filtre par catégorie, tri (ajout récent / A-Z / Z-A), reprise si `list_recent` connaît la série, retrait du favori, incognito, compteur `X/Y`.
+  - Preuves : 10 favoris affichés, 10 vignettes dont 3 replis (sources qui ne servent pas d'image), A→Z et Z→A exactement inverses, filtre catégorie 10 → 2 → 10. `e2e/client.mjs` : `reinitialiser` attend désormais 6 onglets (il en attendait 4, il aurait menti sans crier).
+- (2) Auto-téléchargement : `auto_download` dans `Reglages` (défaut faux, `#[serde(default)]`), `ReglagesVue` et `set_reglages_planificateur` (`Option<bool>`), case dans Paramètres ; `AnnonceTauri` relit les réglages à chaque annonce et lance `download::auto_telecharger` en tâche de fond, un chapitre à la fois, même verrou que la commande (2 actifs, 1 par source).
+  - Preuves : `scheduler::tests::auto_telechargement_ecrit_et_relu`, `l_auto_telechargement_ne_prend_que_les_nouveautes_rapportees`. App réelle : case basculée → `reglages_planificateur` relu renvoie `true` (la clé camelCase `autoDownload` arrive bien), puis retour à `false` (base).
+- (3) Confort webtoon : `lib/auto-defilement.ts` (position suivante bornée, vitesse lue tolérante) + 5 tests ; play/pause et vitesse dans le dock, pause sur molette/toucher, arrêt à la fin ; position `n/total` du chapitre (mesurée « 1/25 ») ; bloc de fin de bande « Chapitre suivant · … ».
+  - Preuves réelles (app debug, export servi sur 3001, fenêtre cachée, CDP 9225, chapitre en ligne) : play → +215 px en 1,2 s ; pause → 0 px sur 0,6 s ; fin de bande → `scrollTop === max` (109 376) et bouton à `aria-pressed=false` ; `.fin-bande` porte « Chapitre suivant · Chapitre 1 ». Le rapport des vitesses à l'écran n'a **pas** été mesuré : `requestAnimationFrame` est bridé dans une fenêtre cachée (même déplacement pour 40, 80 et 160 px/s) ; la proportionnalité est prouvée par les tests du module pur.
+- Portes front : 16/16 code 0 — `lint` 5 avertissements / 0 erreur, `i18n:check` 530 clés, `styles:check` 223 classes / 80 variables, `test` 259/259, `build` vert. Rust : `fmt` 0, `clippy --all-targets -D warnings` 0, `cargo test` 293 + 1 + 23 verts, 0 échec.
+- Correction incidente : `downloads_root_par_defaut` avait un `return` final inutile dans son bloc `#[cfg(test)]`, refusé par `clippy -D warnings` (déjà présent dans l'arbre de travail). `AGENTS.md` §8 : compte i18n 430 → 530.
+- Aucun commit créé (pas demandé).
+
+## 2026-12-19 — Modes de lecture du webtoon (bande, pagé LTR/RTL, double page, ajustement)
+
+### Mini-plan
+
+1. `lib/mode-lecture.ts` pur et testé : réglage `{mode, sens, double, ajustement}`, lecture tolérante de `localStorage`, pas de navigation, pages affichées.
+2. État dans `page.tsx` (préférence d'affichage, relue au montage), sélecteur dans le dock, bascule du rendu bande ↔ pagé, clavier selon le sens.
+3. `app/lecteur-page.tsx` : une ou deux pages centrées, `object-fit: contain`, ajustement largeur/hauteur, page indisponible dite (même état que la bande).
+4. Mesure dans l'app réelle : navigation ±, RTL inverse les flèches, double page montre 2 pages, ajustement change le rendu, persistance après rechargement ; portes front complètes.
+5. Journal, leçons, aucun commit.
+
+### Résultats
+
+- `lib/mode-lecture.ts` + 5 tests (`mode-lecture.test.ts`) : quatre réglages `{mode, sens, double, ajustement}` lus **champ par champ** (une valeur inconnue retombe sur son défaut sans perdre les autres), écrits en JSON, et deux calculs purs (`pasNavigation`, `pagesAffichees` — la dernière page reste seule). `pnpm test` : **264/264**.
+- `app/lecteur-page.tsx` : une ou deux pages centrées, `object-fit: contain`, `dir=rtl` inverse l'ordre de la paire, page indisponible rendue par le même état `pagesEnErreur` que la bande. Le dock perd en mode pagé les contrôles qui n'y servent à rien (zoom, rail, auto-défilement) et gagne un sélecteur de mode, un bouton de sens, un bouton double page et un ajustement.
+- Mesuré dans l'app réelle (seconde instance, CDP 9225) : bande par défaut → mode page démonte `.webtoon` et monte `.lecteur-page` (image d'index 0) ; navigation bouton 1 → 2 ; RTL pose `dir=rtl` et inverse les flèches, clavier **ArrowLeft 5 → 6, ArrowRight 6 → 5** ; double page affiche les index [1, 2] et le pas vaut **2** (5 → 7) ; ajustement hauteur → classe `ajuste-hauteur`, image **197 × 652** dans un cadre **1280 × 746** ; retour à la bande remonte `.webtoon` ; la préférence est écrite dans `localStorage` (`tatami.readerMode`) et relue après rechargement.
+- Clavier LTR : 4 → 5 → 4. Premier relevé à 400 ms jugé faux (valeurs incohérentes) : c'était la latence de rendu, pas le comportement ; à 900 ms tout concorde.
+- Correction au passage : `ArrowDown`/`ArrowUp` étaient avalées (`preventDefault` avant la garde) alors qu'il n'y a pas de bande en mode pagé ; la garde passe avant l'empêchement.
+- Panneau flottant (demandé après la première mesure, parce que le dock s'était allongé) : les réglages de lecture (mode, sens, double page, ajustement, zoom, vitesse d'auto-défilement) sortent du dock et s'ouvrent par le bouton ⚙. Mesuré : dock **640 × 145**, panneau **340 × 271** posé **9 px** au-dessus, **chevauchement 0**. La première version en `position: fixed; bottom: 84px` chevauchait le dock de **76 px** (dock de 145 px de haut) : le panneau est désormais un enfant `absolute` du dock, donc il suit sa hauteur réelle. Échap ferme le panneau, un second Échap le lecteur (mesuré).
+- Dock pendant l'auto-défilement (retour de l'utilisateur, corrigé) : il se range comme au défilement normal, au lieu de rester affiché pendant toute la lecture automatique. Mesuré : dock caché après 1,6 s (+96 px), clic dans la zone de lecture → dock revenu et auto **toujours actif** (+24 px), molette → auto **arrêté** (position immobile).
+- Vitesse d'auto-défilement configurable (retour : « le temps de défilement à configurer ») : le select à trois choix devient un curseur **20–300 px/s** (pas de 10) dans le panneau d'options, valeur bornée et mémorisée. Et la vitesse **effective** suivait mal la consigne : `scrollTop` est quantifié au pixel, donc à 80 px/s les 1,33 px par image devenaient 1 px (60 px/s mesurés). La position est désormais accumulée dans la boucle (`y`) et resynchronisée si une navigation manuelle déplace la bande. Mesuré après : **20 px/s pour 20 demandé**, **295 px/s pour 300**, rapport **14,8** (attendu 15).
+- Portes front 15/15 (le `build` n'est pas lancé pendant que `next dev` tourne) : lint 5 avertissements / 0 erreur, `styles:check` 226 classes / 80 variables, `i18n:check` **538** clés, `ipc:check` 71 appels.
+- Aucun commit créé (pas demandé).
+
+## 2026-12-19 — Recherche globale : le filtre de sources n'était jamais appliqué
+
+### Mini-plan
+
+1. Reproduire dans l'app réelle (seconde instance, profil webview temporaire, CDP 9225) sans toucher à l'instance de l'utilisateur.
+2. Mesurer ce que le cœur reçoit : la clé envoyée par l'interface contre les paramètres de la commande Rust.
+3. Corriger la clé, prouver par IPC direct (liste vide → 0 source, une source → 1) puis par l'interface (aucune carte hors langue).
+4. Étendre `ipc:check` aux noms d'arguments des `invoke`, la prouver rouge puis verte.
+
+### Résultats
+
+- Cause : `page.tsx` envoyait `sources: sourcesDemandees` alors que `recherche_globale` attend `sources_demandees` ; Tauri ignore silencieusement une clé qui ne correspond à aucun paramètre. Mesuré : `sources: []` → **272 sources interrogées, 120 s, `partielle: true`** ; `sourcesDemandees: []` → **0 source, 666 ms** ; `sourcesDemandees: ['MANGADEX']` → **1 source, 1,1 s**.
+- Interface après correction : filtre `fr` → 48 cartes, toutes d'une des 38 sources FR du catalogue, **0 hors FR**. Avant, les résultats ne différaient pas du filtre « toutes les langues » (l'ensemble des sources était le même).
+- `ipc:check` couvre désormais les noms d'arguments (71 appels vérifiés, 0 faux positif) ; prouvée **rouge** en remettant `sources` (`page.tsx:4747 : invoke('recherche_globale') envoie « sources », qu'aucun paramètre de la commande ne reçoit (paramètres : contentRating, id, query, sourcesDemandees)`), **verte** après.
+- Correction voisine : « Toutes les langues » n'apparaît plus deux fois dans le sélecteur (`langs` contient déjà `all`).
+- Portes front 15/15 (le `build` n'est pas lancé pendant que `next dev` tourne) : lint 5 avertissements / 0 erreur, tests 259/259.
+- Aucun commit créé (pas demandé).
+
+## 2026-12-19 — Retour à la source depuis la découverte : grille vide
+
+### Mini-plan
+
+1. Rejouer le trajet exact dans l'app (CDP 9225) : découverte → fiche → lire → « retour à la source ».
+2. Le trajet simple passe ; chercher la condition manquante dans le code (`grilleSource`).
+3. Rejouer avec cette condition : grille de la source visitée, puis « ← Catalogues », puis favori de la même source → lecture → retour à la source.
+4. Corriger, rejouer le même parcours, et vérifier aussi que la grille saine n'est pas rechargée pour rien.
+
+### Résultats
+
+- Cause : `grilleSource` (ref « cette source est déjà chargée ») n'était pas remis à zéro par `backToCatalog`, qui vide pourtant la liste. Après « ← Catalogues », `backToSource` croyait la grille présente et ne rechargeait rien : la vue de la source s'affichait avec **0 webtoon**, sans chargement ni erreur.
+- Preuve rouge (avant correctif, CDP 9225) : favori MANGASORIGINES ouvert depuis la Bibliothèque → chapitre → lecteur → retour à la source → entête `MANGASORIGINES`, **0 carte**, 0 chargement, 0 erreur, inchangé 6 s plus tard.
+- Correctif : `backToCatalog` remet `grilleSource.current = null` ; et `backToSource` recharge aussi quand la liste est vide (`grilleSource.current !== source.name || latest.length === 0`), parce qu'un échec réseau laisse le marqueur posé sur une liste vide.
+- Preuve verte (même parcours, instance neuve) : source MANGASORIGINES ouverte (24 cartes) → « ← Catalogues » → favori Overgeared → chapitre → retour à la source → `MANGASORIGINES`, **24 cartes**.
+- Portes : typecheck, lint (5 avertissements / 0 erreur), hooks:check vertes.
+
+## 2026-12-19 — Fusion de « Bibliothèque » et « Mes Lectures » en « Ma collection »
+
+### Mini-plan
+
+1. Constat : deux onglets voisins rendent la même carte (`.dl-card`) alors que leur contenu diffère (favoris contre historique + signets).
+2. Fusionner en un onglet à trois sous-vues (`seg-btn` + `aria-pressed`) avec les compteurs, l'incognito partagé et l'action « vider l'historique » dans la sous-vue qui la concerne.
+3. Supprimer la vue Bibliothèque devenue redondante et ses clés i18n mortes ; adapter le harnais E2E (6 onglets → 5).
+4. Mesurer dans l'app : onglets, sous-vues, contenu de chacune, et ouverture d'une fiche depuis une carte de favori.
+
+### Résultats
+
+- Onglet unique « Ma collection » (`nav.collection`) : sous-vues **Favoris · 11**, **Historique · 24**, **Signets · 3** mesurées. La sous-vue Favoris garde les puces de catégorie et le tri ; l'historique garde « reprendre / oublier » et « vider l'historique » ; les signets gardent « rouvrir / retirer » et ont désormais un état vide explicite.
+- Mesuré : clic sur une carte de favori → fiche **Overgeared** ouverte (la vue collection cède la place grâce à `!openManga`, ce que l'ancienne vue « Mes Lectures » ne faisait pas).
+- 4 clés i18n mortes supprimées (`accueil.vos.signets`, `accueil.pages.marquees`, `lectures.encours`, `biblio.sous.titre`), 1 unité de vitesse traduite (`lecteur.auto.vitesse.valeur`) ; `i18n:check` **539 clés**.
+- `e2e/client.mjs` attend 5 onglets (il en attendait 6 après l'ajout de la Bibliothèque).
+- Portes : 14/14 vertes (typecheck, lint 5 avertissements / 0 erreur, i18n, styles, hooks, pages, lecteur, ipc, français, libellés, arrondi, moteur, perso, chemins, tests).
+
+## 2026-12-19 — Fiche d'une source perso sans détails : le dire
+
+### Mini-plan
+
+1. Mesurer : une source perso fournie affiche couverture et résumé ; une source perso vide n'affiche rien du tout.
+2. Ajouter une ligne explicite quand `info` est chargée mais qu'il n'y a ni résumé ni métadonnées, et que la source est scriptée.
+3. Vérifier dans l'app que la ligne apparaît sur la source vide et pas sur celle qui fournit des détails.
+
+### Résultats
+
+- Mesuré : `custom:sushiscan` (Sawako) affiche couverture + résumé + source ; `custom:rimuscan` (The Demon God) n'affichait rien, et `details` explique pourquoi : site déménagé (« Nouvelle adresse : rimucomics.com »), description vide, `coverUrl` null, 0 genre.
+- Ajout de `fiche.sans.details` (« Cette source ne fournit ni résumé ni métadonnées pour cette série. »), rendu seulement si `info` est chargée, sans résumé, sans ligne de métadonnées, et source scriptée (`custom:` ou drapeau `custom`).
+- Vérifié dans l'app : la ligne s'affiche sur The Demon God (rimuscan) ; elle ne peut pas s'afficher sur Sawako (sushiscan), où la mesure précédente a montré un résumé et une vignette présents.
+- Portes : typecheck, lint (5 avertissements / 0 erreur), i18n **544** clés, français, styles, hooks, pages, ipc vertes ; tests verts.
+
+## 2026-12-19 — Écran Téléchargements : préparation lisible et état vide
+
+### Mini-plan
+
+1. Mesurer ce que la file affiche pendant la préparation (« préparation… » tant que `total` vaut 0).
+2. Nommer l'étape en cours (liste des chapitres, vérification des fichiers déjà présents) et ne poser le total qu'une fois la préparation finie.
+3. Donner un état vide explicite à l'écran au lieu d'une ligne grise.
+4. Vérifier dans l'app avec la file persistée réelle (« Reprendre la file »).
+
+### Résultats
+
+- La ligne de file affichait `préparation…` (littéral français en dur, invisible pour `francais:check` car dans une expression ternaire) pendant `chapters`, `clean_partials` et `missing_chapters`.
+- Mesuré dans l'app (file persistée amorcée puis reprise) : la ligne montre **« vérification des fichiers déjà présents… »**, puis **« 0/30 chapitres · Volume 1 »**. La pause cliquée pendant le premier chapitre arrête la file entre deux chapitres (comportement existant).
+- État vide : rendu enrichi (titre, note, bouton vers les catalogues), mais **non observé** dans l'app — la bibliothèque de l'utilisateur n'était pas vide pendant la mesure (téléchargements en cours dans son instance). Rendu non mesuré, seulement compilé.
+- i18n : `telechargements.aucun` supprimée (devenue morte), **544** clés.
+- La lenteur perçue de la préparation vient surtout d'attentes du moteur (liste de chapitres, source lente) : cette passe ne les accélère pas, elle les rend lisibles.
+
+## 2026-12-19 — Téléchargements : accélérer la préparation par chapitre
+
+### Mini-plan
+
+1. Mesurer où part le temps entre le lancement d'un chapitre et la requête `pages` (identifiants horodatés du journal).
+2. Constater que `run_download` refaisait `details` + `chapters` pour chaque chapitre, même sur une source scriptée où `pages` n'en a pas besoin.
+3. Ne garder ces appels que pour les sources natives, puis mesurer la fenêtre avant `pages`.
+
+### Résultats
+
+- Trace avant (custom:sushiscan, Sawako) : `details` et `chapters` envoyés pour le chapitre, `pages` seulement ~2,5 s plus tard.
+- Correctif (`download.rs`) : une source `custom:` va droit à `pages` ; l'URL du challenge retombe sur `mangaUrl`. Les sources natives gardent le préchauffage (`chapters` peuple le cache exigé par `pages`, `details` donne l'URL publique du challenge).
+- Mesure après : `pages` envoyé **10 ms** après le lancement, **aucun** `details`/`chapters` dans la fenêtre (epoch des identifiants du journal comparé à t0).
+- Tests : `cargo test --lib` **293 verts**, dont les 13 de `download` ; `fmt` et `clippy --all-targets -D warnings` verts. Les cibles d'intégration n'ont pas pu être rééditées pendant la mesure : l'instance de l'utilisateur tient `tatami-desktop.exe` (os error 5) ; elles étaient vertes plus tôt et ne touchent pas `download.rs`.
+
+## 2026-12-19 — Téléchargements : un toast par chapitre, et un avancement illisible
+
+### Mini-plan
+
+1. Constater la source des notifications : `runDownload` posait un toast « Téléchargé : … » après **chaque** chapitre d'un lot.
+2. Remplacer par un seul bilan en fin de file, et garder le toast unitaire hors lot.
+3. Faire avancer les barres **dans** le chapitre courant (fiche et file) et afficher les pages en cours.
+4. Mesurer dans l'app sur un lot réel : toasts émis et largeurs prises par la barre.
+
+### Résultats
+
+- Lot de 2 chapitres (custom:sushiscan, Sawako) mesuré : toasts = « « Volume 5 » ajouté à la file (1 en attente) » puis **« 2 chapitres téléchargés. »** ; plus aucun « Téléchargé : … » par chapitre.
+- La barre du lot a pris **93 largeurs distinctes de 0 à 100 %** (avant : un cran par chapitre seulement), avec le texte « 0/2 chapitres · Volume 4 · 14/202 pages » en cours et « 2/2 chapitres » à la fin.
+- La même fraction de pages s'affiche dans la file de l'écran Téléchargements (`{n}/{total} pages`).
+- Le dossier téléchargé pour la mesure a été supprimé après relevé.
+- Portes : typecheck, lint (5 avertissements / 0 erreur), i18n **547** clés, français, styles, hooks, pages, ipc vertes.
+
+## 2026-12-19 — Téléchargements : la carte de la bibliothèque suit la file
+
+### Mini-plan
+
+1. Reproduire : lancer une file et lire l'écran Téléchargements pendant qu'elle tourne.
+2. Constater que `refreshDownloads` n'est appelé qu'à la fin de la file (et qu'un appel par chapitre réafficherait le squelette, donc clignoterait).
+3. Rafraîchir après chaque chapitre sans squelette après la première lecture.
+4. Mesurer le nombre de cartes et les statistiques pendant la file.
+
+### Résultats
+
+- Mesuré avant/après dans l'app (file reprise sur `custom:sushiscan`, Sawako) : la carte du webtoon apparaît pendant la file (« Sawako · custom:sushiscan · 1/30 chapitres »), les statistiques passent de 6 webtoons / 23 chapitres / 505,3 Mo à **7 / 24 / 575,3 Mo**, et le nombre de squelettes est resté à **0** à chaque échantillon.
+- `refreshDownloads` n'affiche le squelette que lors de la première lecture (`bibliothequeDejaChargee`) : un rafraîchissement par chapitre met la grille à jour au lieu de la remplacer.
+- Le dossier téléchargé pour la mesure a été supprimé après relevé.
+- Portes : typecheck, lint (5 avertissements / 0 erreur), hooks:check vertes.
+
+## 2026-12-19 — Recherche dans « Ma collection »
+
+### Mini-plan
+
+1. Un champ de recherche partagé par les trois sous-vues (favoris, historique, signets).
+2. Un prédicat unique : titre, source affichée, catégorie (favoris), titre de chapitre (historique, signets).
+3. Un message de vide spécifique quand la recherche ne rend rien, et les listes entières quand le champ est effacé.
+4. Mesurer dans l'app.
+
+### Résultats
+
+- Mesuré dans l'app : **11 favoris** → saisie « Overgeared » → **1 carte** ; terme inexistant → **0 carte** et « Aucun résultat pour « zzzz-introuvable » » dans **les trois** sous-vues ; champ effacé → **11 cartes** et champ vide.
+- Portes : typecheck, lint (5 avertissements / 0 erreur), i18n **549** clés, français, styles, hooks, pages, ipc vertes.
+
+## 2026-12-19 — Documents légaux : conditions d'utilisation et confidentialité
+
+### Mini-plan
+
+1. Rédiger les conditions d'utilisation (FR + EN) : usage, sources et contenu, âge, données, garanties.
+2. Remettre la politique de confidentialité en accord avec ce que la v1 fait réellement.
+3. Mettre à jour la version HTML et le README (liens, mentions de réseau).
+4. Relecture humaine : ce n'est pas un avis juridique.
+
+### Résultats
+
+- `docs/conditions-utilisation.md` créé (FR + EN) : usage personnel, responsabilité de l'utilisateur sur les sources et le droit d'auteur, pas de contournement de paywall/DRM, scripts perso locaux, contenu adulte et incognito ≠ contrôle parental, garanties GPLv3. Il rappelle que la GPLv3 régit le code et que ces conditions ne restreignent pas ses droits.
+- `docs/privacy-policy.md` et `docs/privacy-policy.html` corrigés : date, retrait des services de suivi et des jetons OAuth dans le trousseau (aucun code de suivi n'est branché), ajout des journaux (`%APPDATA%\Tatami\logs`, rotation à 2 Mo, purge depuis les réglages), des sauvegardes exportées et du fait que la base locale n'est pas chiffrée, phrase disant que les sites interrogés voient l'IP comme un navigateur.
+- `README.md` : liens vers les deux documents ; la ligne « résolution DNS en DNS-over-HTTPS via Cloudflare » est retirée (aucun code DoH dans l'arbre actuel : okhttp utilise le résolveur du système, `client.dns.lookup`).
+- Ce n'est pas un avis juridique : une relecture par un professionnel reste nécessaire avant publication.
+
+## 2026-12-19 — Tests de mise à jour : ce qui se prouve maintenant, ce qui attend un compte dédié
+
+### Mini-plan
+
+1. Relever ce que les tests automatiques couvrent déjà.
+2. Compléter la procédure de validation avec les cas du plan M5 qui manquaient (signature altérée, octet modifié, fréquence, file active).
+3. Nommer ce qui reste bloqué : compte dédié, installeurs signés rc.1/rc.2, clé de test.
+
+### Résultats
+
+- Automatique : `cargo test --lib maj` → **6 tests verts** ; `node --test lib/maj.test.ts` → **9 verts**.
+- `docs/validation-mises-a-jour.md` : ajout des scénarios 7 (signature altérée dans `latest.json`), 8 (octet de l'installeur modifié), 9 (fréquence : +1 au premier démarrage, 0 au second, +1 manuel, 0 si l'interrupteur est coupé), 10 (file active : bouton d'installation désactivé avec la raison, puis actif, aucun `.part`), et de la section « ce qui reste bloqué ».
+- Non exécuté : l'installation réelle rc.1 → rc.2. L'instance de l'utilisateur tient `tatami-desktop.exe` (donc pas de reconstruction avec `tauri.test.conf.json`), et le parcours exige un compte Windows dédié ou une VM, deux installeurs signés et la clé privée de test. Le banc CDP existant (`.mesures/maj/`, serveur 8799, six scénarios) couvre la détection et les refus au niveau `check()` sans installer ; il se relancera dès que le binaire de test pourra être construit.
+
+## 2026-12-19 — Banc de mise à jour rejoué sans installation (M5 partiel)
+
+### Mini-plan
+
+1. L'app étant fermée à la demande, reconstruire le binaire avec la configuration de test.
+2. Relancer le serveur local de manifestes signés et rejouer détection + refus par CDP.
+3. Consigner ce qui est prouvé et ce qui ne l'est pas (installation réelle, fréquence, file active).
+
+### Résultats
+
+- Le banc (`.mesures/maj/serveur.cjs` + CDP) a rejoué les six scénarios : `detection` propose 0.2.1, `inferieure` ne propose rien, `endpointeteint` affiche l'erreur réseau ; `sigalteree`, `octetsalteres` et `signedmismatch` sont **proposés malgré leur signature altérée**, parce que le plugin ne vérifie la signature qu'au téléchargement.
+- En allant jusqu'à l'installation (payload factice, `window.confirm` forcé) : refus de signature pour les deux premiers (« Rien n'a été installé »), message générique pour le troisième (la variante « signed for version … » n'est pas reconnue par la classification du cœur - point ouvert). Aucune installation n'a eu lieu.
+- Nécessite une surcharge locale `-c .mesures/maj/tauri.maj-local.conf.json` : la clé du serveur de test n'est pas celle de `tauri.test.conf.json` (laissée intacte, elle sert peut-être aux vraies rc). Les versions des scénarios ont été relevées (0.2.0-rc.6 < 0.2.0 se lit « à jour »).
+- Le binaire a été reconstruit ensuite avec la configuration **normale**.
+- **Aucune case de M5 cochée** : l'installation rc.1 → rc.2, la fréquence et la file active demandent un compte Windows dédié/VM et deux installeurs signés.
+
+## 2026-12-20 — Essai de signature Authenticode avec signtool (local)
+
+### Mini-plan
+
+1. Certificat de test auto-signé dans le magasin utilisateur (retiré à la fin), signer une **copie** de l'exe avec `/fd SHA256`.
+2. Vérifier avec `signtool verify /pa` et `Get-AuthenticodeSignature`.
+3. Altérer un octet pour prouver que la signature couvre réellement le fichier.
+
+### Résultats
+
+- `signtool sign` : succès (code 0), signature ajoutée à la copie de 26,2 Mo.
+- Fichier intact : `signtool verify /pa` ne rapporte **qu'une** erreur, « certificat racine non approuvé » (attendu pour un auto-signé) ; `Get-AuthenticodeSignature` → `UnknownError`.
+- Un octet altéré : signtool → WinVerifyTrust `0x80096010` ; `Get-AuthenticodeSignature` → **`HashMismatch`** avec le message explicite. La signature mord.
+- `Valid` n'est pas atteint localement : il exige une racine approuvée (SignPath en production, ou ajouter la racine de test au magasin de confiance — décision de sécurité non prise).
+- Certificat retiré du magasin après l'essai (vérifié), copie signée supprimée ; journal dans `.mesures/signature/`.
+
+## 2026-12-20 — Documentation de release (sans certificat)
+
+### Mini-plan
+
+1. Écrire le runbook `docs/mise-a-jour.md` à partir de ce que le dépôt fait réellement (`release.yml`, `preparer-release.ps1`, test `signature_installeur`).
+2. Rédiger les notes `v0.2.0` sur le modèle de `v0.1.0`, en brouillon assumé (empreintes et changelog à la release).
+3. Ajouter la section « Mises à jour » du README.
+4. Ne cocher aucune case qui dépende d'une publication réelle.
+
+### Résultats
+
+- `docs/mise-a-jour.md` : distingue l'updater de l'application (minisign) de la mise à jour du moteur, les clés et les canaux (stable / `canal-rc`), les commandes exactes (build avec overlay, `preparer-release.ps1`, test `signature_installeur --ignored`), la publication, et le retour arrière (pas de rétrogradation : publier une version supérieure). La partie Authenticode/SignPath est marquée `À VÉRIFIER`.
+- `docs/releases/v0.2.0.md` : notes bilingues en **brouillon** ; les hashes restent `À COMPLÉTER` tant qu'aucun installeur n'est construit.
+- `README.md` : section « Mises à jour ».
+- Aucun code touché, donc aucune porte à relancer ; les fichiers sont documentaires.
+
+## 2026-12-20 — Installeurs construits sans Authenticode
+
+- `pnpm tauri build` (release, 26 min 52 s, 2 jobs) → NSIS `Tatami_0.2.0_x64-setup.exe` (56,41 Mo, `ae07c2…41f24`) et MSI `Tatami_0.2.0_x64_en-US.msi` (62,39 Mo, `b7cd79…878a1`), les deux `NotSigned` (attendu sans certificat).
+- Pas de `.sig` ni de `latest.json` : ils exigent la clé minisign de l'updater (`TAURI_SIGNING_PRIVATE_KEY`), distincte d'Authenticode. Les empreintes des notes de release restent donc `À COMPLÉTER` : toute reconstruction les change.

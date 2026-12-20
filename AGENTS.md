@@ -174,7 +174,11 @@ le 2026-10-09 — `Progression` en camelCase alors que `HistoryEntry` sort en
 snake_case, donc ni marqueur de chapitre courant ni bouton « reprendre ». Les
 paires type ↔ structure sont **déclarées** dans le script ; son pendant côté
 Rust est `les_champs_de_history_entry_sont_en_snake_case`, qui fige les noms
-**émis**. Les deux se lisent mutuellement.
+**émis**. Les deux se lisent mutuellement. Depuis le 2026-12-19, la même porte
+refuse aussi une clé d'argument `invoke` qui n'est le camelCase d'aucun
+paramètre de la commande Rust : Tauri l'ignore en silence (mesuré : `sources`
+au lieu de `sources_demandees`, le filtre de langue de la recherche globale
+n'était jamais appliqué).
 
 **Neuvième porte : `pnpm moteur:check`** (`scripts/check-moteur-js.mjs`) refuse,
 dans `docs/*.js`, une construction que le moteur de l'application refuse et que
@@ -191,7 +195,7 @@ précise son dossier, parce que la plupart échouent depuis la racine :
 cd apps\desktop
 pnpm typecheck          # tsc --noEmit
 pnpm lint               # eslint ; 5 warnings exhaustive-deps connus, 0 erreur
-pnpm i18n:check         # aucune clé morte ni manquante (430 clés)
+pnpm i18n:check         # aucune clé morte ni manquante (549 clés)
 pnpm hooks:check        # aucune dépendance d'effet recréée à chaque rendu
 pnpm chemins:check      # aucun chemin affiché sans cheminLisible(…)
 pnpm pages:check        # le <img> du lecteur gère l'échec et le dit
